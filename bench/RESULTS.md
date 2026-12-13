@@ -70,6 +70,46 @@ Every image task passed 3/3 for all four; average cost per task with Claude Opus
 `gauge` is the weakest for Provenance Browser: its first-look crop is downscaled, so agents zoom into each dial (or download it and measure the needle) before
 answering. Every run is in [bench/results/image_runs.jsonl](results/image_runs.jsonl).
 
+## PinchTab on the everyday tasks
+
+The everyday row of the overview chart (public sites, capability gate, hard multi-step, image-heavy: 30 tasks × 3
+runs) with [PinchTab](https://github.com/pinchtab/pinchtab) as a third tool, Claude Opus 5.5 throughout, December 2026.
+
+| tool | passed | tokens / run | calls / run | time / run | cost / run |
+|---|---|---|---|---|---|
+| Provenance Browser | 90/90 | 169k | 5.9 | 25 s | |
+| PinchTab 0.15.2 | 90/90 | 262k | 7.7 | 28 s | $0.20 |
+| Claude in Chrome | 90/90 | 418k | 15.3 | 51 s | |
+
+| suite | PinchTab | Provenance Browser | Claude in Chrome |
+|---|---|---|---|
+| public sites (5 × 3) | 161k · 4.9 calls · 24 s | 101k · 3.1 · 20 s | 369k · 13.2 · 39 s |
+| capability gate (11 × 3) | 174k · 5.3 · 20 s | 136k · 4.6 · 20 s | 356k · 13.8 · 46 s |
+| hard multi-step (7 × 3) | 498k · 14.2 · 47 s | 220k · 7.9 · 30 s | 574k · 20.4 · 69 s |
+| image-heavy (7 × 3) | 235k · 7.1 · 23 s | 218k · 8.0 · 30 s | 393k · 14.2 · 50 s |
+
+PinchTab passed every run. It's close to Provenance Browser on the short tasks and falls behind on the long hard
+ones: `iframe` 934k tokens and 25 calls a run, `virtual` 747k · 21, `shadow` 713k · 20 (Provenance Browser 215k,
+167k, 307k). On the hard and image suites, measured by the same harness for all three, list-price cost per run was
+$0.27 for PinchTab, $0.20 for Provenance Browser and $0.48 for Claude in Chrome. The Provenance Browser and Claude in
+Chrome public-site and gate numbers are the fixed ones in bench/chart.py (an earlier harness); everything PinchTab
+ran through `bench/run.py`. Per-task numbers: `python3 bench/run.py table --suite <suite> --tag pinchtab-0.15.2`.
+
+**Setup** (config `pt` in bench/run.py, tag `pinchtab-0.15.2`; four smoke runs before it are tagged `pt-smoke`).
+PinchTab v0.15.2, the latest release (`96d1508`), the GitHub release binary checked against the release's
+checksums.txt. Its README's agent integration for Claude Code is the `pinchtab` CLI plus its own agent skill (what
+`npm install -g pinchtab` copies into `~/.claude/skills`), so it got what Provenance Browser gets: the skill's
+SKILL.md from the release tag appended to the prompt, with its directory named so its reference files could be Read,
+and the instruction to browse only with the `pinchtab` CLI through Bash. Every run had a fresh config, state dir, port
+and token, and a private headless Chrome for Testing 153 (the same build Provenance Browser's own target uses). The
+security gates these tasks need were switched on in that config (eval, downloads, uploads, cookies); the domain
+allowlist was local-only for the fixture suites and open for the public-site suite. PinchTab's IDPI content wrapping
+stayed on, as shipped. Isolation was stricter than the earlier rows needed, because this machine's own Claude Code
+setup points at Provenance Browser: no CLAUDE.md or auto-memory (`CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`,
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`), `--setting-sources project`, no MCP servers (`--strict-mcp-config`), no
+Skill tool. The init event of each run lists no MCP servers and no user skills. No run used another tool or fetched
+pages outside the browser (0 violations), none timed out. Total list price for the 90 runs: $18.21.
+
 ## Capability suites
 
 The misses: on MiniWoB++ `text-editor` ("give the text Neque, the style bold"), Provenance Browser and Claude in

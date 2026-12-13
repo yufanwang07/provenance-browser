@@ -21,6 +21,8 @@ pb   claude -p --no-chrome, WebFetch/WebSearch/Agent off, told to browse only wi
      $PB_CHROME_HOME (default ~/.provenance-browser); the bench leaves that daemon running and closes the tabs the
      run opened on the task's sites.
 cic  claude -p --chrome: default tools plus the Claude in Chrome extension driving the real Chrome.
+pt   PinchTab (release binary + its own `pinchtab` skill from $PT_HOME), like pb but with the `pinchtab` CLI: fresh
+     config/state/port per run, private headless Chrome for Testing, no CLAUDE.md, memory, MCP servers or Skill tool.
 Both Claude configs run with background tasks off (CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1, Monitor disallowed): in
 `claude -p` a command left running in the background when the agent ends its turn dies with the run, unanswered.
 
@@ -52,7 +54,16 @@ CODEX = os.environ.get("CODEX_BIN") or "/Applications/ChatGPT.app/Contents/Resou
 CODEX_MODEL = os.environ.get("CODEX_MODEL", "gpt-6.2-sol")
 CODEX_EFFORT = os.environ.get("CODEX_EFFORT", "medium")
 CODEX_CFGS = ("pbx", "cxc")
-CFGS = ("pb", "cic", "pbx", "cxc")
+CFGS = ("pb", "cic", "pbx", "cxc", "pt")
+# pt: PinchTab (github.com/pinchtab/pinchtab), added to answer "how does it compare?". Release binary and its own
+# `pinchtab` agent skill (the one its npm package installs into ~/.claude/skills), both from PT_HOME.
+PT_HOME = os.path.expanduser(os.environ.get("PT_HOME") or "~/.local/pinchtab-bench")
+PT_CHROME = os.environ.get("PT_CHROME") or os.path.expanduser(
+    "~/Library/Caches/ms-playwright/chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/"
+    "Google Chrome for Testing")
+# pt runs get stricter isolation than the pb/cic rows needed: the machine's own CLAUDE.md, memory, skills and MCP
+# servers all point at Provenance Browser, so they are switched off for pt (no MCP servers, no Skill tool).
+PT_ISO_ENV = {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1"}
 CHROME_SUITES = ("webvoyager", "om2w", "odysseys")  # pb/pbx drive the user's Chrome through the extension here (see the docstring)
 CHROME_HOME = os.path.expanduser(os.environ.get("PB_CHROME_HOME") or "~/.provenance-browser")
 SUFFIX = " Finish with one line starting 'ANSWER:' that contains the answer."
@@ -77,11 +88,13 @@ OPEN_WEB = ("om2w", "odysseys")  # judged from the transcript; tasks roam the op
 # Capability (cap, miniwob, webvoyager): 3 runs per task each, Provenance Browser on 0.3.2. WebVoyager pb and pbx
 # from "chrome-wv" (the user's Chrome, CHROME_SUITES); their earlier headless runs stay in the log.
 CX = {"pbx": ("codex-0.3.2", {}), "cxc": ("codex-0.3.2", {})}
+# PinchTab (pt): v0.15.2 release on the four everyday suites, 3 runs per task ("pt-smoke": the 4 smoke runs before it).
+PT = {"pt": ("pinchtab-0.15.2", {})}
 PUBLISHED = {
-    "public": dict(CX),
-    "gate": dict(CX),
-    "hard": {"pb": ("hard-0.3.1d", {}), "cic": ("hard", {"iframe": "hard-iframe2"}), **CX},
-    "image": {"pb": ("image-0.3.1", {}), "cic": ("image-0.3.1", {}), **CX},
+    "public": dict(CX, **PT),
+    "gate": dict(CX, **PT),
+    "hard": {"pb": ("hard-0.3.1d", {}), "cic": ("hard", {"iframe": "hard-iframe2"}), **CX, **PT},
+    "image": {"pb": ("image-0.3.1", {}), "cic": ("image-0.3.1", {}), **CX, **PT},
     "miniwob": {"pb": ("base-mw", {}), "cic": ("base-mw", {}), "pbx": ("base-miniwob", {}), "cxc": ("base-miniwob", {})},
     "webvoyager": {"pb": ("chrome-wv", {}), "cic": ("base-wv", {}), "pbx": ("chrome-wv", {}),
                    "cxc": ("base-webvoyager", {})},
@@ -126,6 +139,45 @@ def load(tags=None, suite="hard"):
 def skill():
     t = open(os.path.join(ROOT, "src", "provenance_browser", "SKILL.md")).read()
     return t.split("---", 2)[2].strip()
+
+
+def pt_skill():
+    """PinchTab's own agent skill (skills/pinchtab/SKILL.md at the release tag), body only, with its directory named
+    the way Claude Code names an installed skill's base directory, so its relative reference links resolve."""
+    d = os.path.join(PT_HOME, "skill", "pinchtab")
+    t = open(os.path.join(d, "SKILL.md")).read()
+    return f"Base directory for this skill: {d}\n\n" + t.split("---", 2)[2].strip()
+
+
+def pt_prepare(work, suite):
+    """A fresh PinchTab: its own config, state dir, ports and token, a private headless Chrome for Testing (never the
+    user's Chrome). Security gates a user would open for these tasks are on (eval, downloads, uploads, cookies);
+    the public suite browses live sites, so the domain allowlist is open there and local-only otherwise."""
+    import socket
+    d = tempfile.mkdtemp(prefix="pt_")
+    with socket.socket() as so:
+        so.bind(("127.0.0.1", 0))
+        port = so.getsockname()[1]
+    env = {"PINCHTAB_CONFIG": os.path.join(d, "config.json"), "PATH": os.path.join(PT_HOME, "bin") + os.pathsep +
+           os.environ.get("PATH", "")}
+    pt = os.path.join(PT_HOME, "bin", "pinchtab")
+    e = dict(os.environ, **env)
+    subprocess.run([pt, "config", "init"], env=e, cwd=d, capture_output=True, timeout=60, check=True)
+    domains = ["*"] if suite == "public" else ["127.0.0.1", "localhost", "::1"]
+    patch = {"server": {"port": str(port), "stateDir": os.path.join(d, "state")},
+             "browser": {"binary": PT_CHROME, "extensionPaths": []},
+             "instanceDefaults": {"mode": "headless"},
+             "multiInstance": {"instancePortStart": port + 1, "instancePortEnd": port + 40},
+             "security": {"allowEvaluate": True, "allowDownload": True, "allowUpload": True, "allowCookies": True,
+                          "allowedDomains": domains, "downloadAllowedDomains": ["127.0.0.1", "localhost"]}}
+    subprocess.run([pt, "config", "patch", json.dumps(patch)], env=e, cwd=d, capture_output=True, timeout=60,
+                   check=True)
+
+    def teardown():
+        subprocess.run([pt, "server", "stop"], env=e, cwd=d, capture_output=True, timeout=60)
+        subprocess.run(["pkill", "-9", "-f", d], capture_output=True, timeout=30)  # anything left on its state dir
+        shutil.rmtree(d, ignore_errors=True)
+    return env, teardown
 
 
 def chrome_skill():
@@ -277,6 +329,9 @@ def parse_claude(out, config):
                         viol += 1
                     elif config == "pb" and n not in ("Bash", "Read", "ToolSearch", "Skill"):
                         viol += 1
+                    elif config == "pt" and (n not in ("Bash", "Read", "ToolSearch") or
+                                             (n == "Bash" and "provenance-browser" in c)):
+                        viol += 1
         elif ev.get("type") == "result":
             result, models = ev.get("result") or "", ev.get("modelUsage") or {}
     tok_in = sum(m.get("inputTokens", 0) + m.get("cacheReadInputTokens", 0) + m.get("cacheCreationInputTokens", 0)
@@ -341,6 +396,17 @@ def run_one(ht, suite, config, task, tag):
                "--permission-mode", "bypassPermissions"]
         cmd += ["--max-turns", str(turns)] if turns else []
         env.update(NOBG_ENV)
+    elif config == "pt":
+        penv, pt_teardown = pt_prepare(work, suite)
+        env = {k: v for k, v in env.items() if not k.startswith("PINCHTAB_")}
+        env.update(penv, **PT_ISO_ENV, **NOBG_ENV)
+        full = (prompt + " Browse only with the `pinchtab` CLI through Bash; you may Read the image and downloaded "
+                "files it prints. " + NOFETCH + SUFFIX + "\n\n<skill name=\"pinchtab\">\n" + pt_skill() + "\n</skill>")
+        cmd = ["claude", "-p", full, "--output-format", "stream-json", "--verbose", "--model", MODEL, "--no-chrome",
+               "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--setting-sources", "project",
+               "--disallowedTools", "WebFetch,WebSearch,Agent,Task,Skill," + NOBG_TOOLS,
+               "--permission-mode", "bypassPermissions"]
+        cmd += ["--max-turns", str(turns)] if turns else []
     elif config == "cic":
         full = prompt + " Use the Claude in Chrome browser tools; you may read downloaded files from disk. " + \
             NOFETCH + SUFFIX
@@ -388,6 +454,8 @@ def run_one(ht, suite, config, task, tag):
     else:
         (ok, why), score, jd = ht.check(rid, result), None, {}
     ok = ok and bool(result)
+    if config == "pt":
+        pt_teardown()
     if home:
         subprocess.run(["provenance-browser", "stop"], env=env, capture_output=True, timeout=60)
         shutil.rmtree(home, ignore_errors=True)
@@ -486,10 +554,16 @@ def main(argv):
         # open-web suites: cic starts half way down the list, so the two configs aren't on the same site at once
         order = todo[len(todo) // 2:] + todo[:len(todo) // 2] if suite in OPEN_WEB and cfg == "cic" else todo
         stop = float(os.environ.get("BENCH_STOP_WEEK_PCT") or 101)  # usage cap: stop once the 7-day window hits it
+        cap, spent = float(os.environ.get("BENCH_STOP_COST") or 1e9), 0.0  # list-price cap for this invocation
         for _ in range(reps):
             for t in order:
-                if (run_one(ht, suite, cfg, t, tag).get("week_pct") or 0) >= stop:
+                rec = run_one(ht, suite, cfg, t, tag)
+                spent += rec.get("cost") or 0
+                if (rec.get("week_pct") or 0) >= stop:
                     print(f"{cfg}: stopping, seven-day usage at or above {stop}%", flush=True)
+                    return
+                if spent >= cap:
+                    print(f"{cfg}: stopping, list-price cost ${spent:.2f} reached BENCH_STOP_COST", flush=True)
                     return
 
     ths = [threading.Thread(target=worker, args=(c,)) for c in opts.get("configs", "pb,cic").split(",")]
