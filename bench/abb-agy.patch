@@ -1,0 +1,397 @@
+diff --git a/src/agy.mjs b/src/agy.mjs
+new file mode 100644
+index 0000000..3d67b96
+--- /dev/null
++++ b/src/agy.mjs
+@@ -0,0 +1,263 @@
++// Antigravity CLI (`agy`) lanes, added by the provenance-browser authors: the same agent and
++// model with two browser surfaces.
++//
++//   agy-builtin   agy's own browser: the `/browser` subagent, which drives Chrome through
++//                 Chrome DevTools MCP (`chrome-devtools-mcp --autoConnect`, started by agy).
++//   agy-pb        provenance-browser's MCP server + SKILL.md, the way `provenance-browser setup agy`
++//                 wires agy; agy's browser can't open pages (execute_url denied, no Chrome to attach to).
++//
++// Isolation: every run gets a fresh HOME (only ~/Library/Keychains is linked in, for agy's
++// sign-in), so no GEMINI.md, user MCP servers, skills, plugins or settings from the machine are
++// loaded. Shell commands and URL fetching are denied in both lanes, so pages can only be reached
++// through the browser. Every run gets its own private headless Chromium (Playwright's Chrome for
++// Testing) at the harness viewport; for agy-builtin it lives at the default Chrome profile path
++// inside the fake HOME, which is where agy's autoConnect looks.
++import { execFileSync, spawn } from 'node:child_process';
++import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
++import { homedir, tmpdir } from 'node:os';
++import { join } from 'node:path';
++
++const PB_REPO = process.env.PB_REPO || join(homedir(), 'Desktop/Development/provenance-browser');
++const PB_BIN = process.env.PB_BIN || join(homedir(), '.pyenv/versions/3.13.12/bin/provenance-browser');
++const PB_CHROMIUM = process.env.PB_CHROMIUM ||
++  join(homedir(), 'Library/Caches/ms-playwright/chromium-1243/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing');
++export const AGY_MODEL = process.env.AGY_MODEL || 'gemini-4-hydrogen-medium';
++
++const BASE_DENY = ['command(*)', 'read_url(*)'];
++
++async function startChromium(userDataDir) {
++  mkdirSync(userDataDir, { recursive: true });
++  const chromium = spawn(PB_CHROMIUM, [
++    '--headless=new', '--remote-debugging-port=0', '--window-size=1728,1033', `--user-data-dir=${userDataDir}`,
++    '--no-first-run', '--no-default-browser-check', '--use-mock-keychain', '--password-store=basic',
++    '--disable-blink-features=AutomationControlled', 'about:blank',
++  ], { stdio: 'ignore', detached: true });
++  const portFile = join(userDataDir, 'DevToolsActivePort');
++  for (let i = 0; i < 100 && !existsSync(portFile); i++) await new Promise((r) => setTimeout(r, 100));
++  const port = readFileSync(portFile, 'utf8').split('\n')[0].trim();
++  return { chromium, port };
++}
++
++function fakeHome(runId, lane) {
++  const base = mkdtempSync(join(tmpdir(), `agy-${lane}-${runId.slice(-6)}-`));
++  const home = join(base, 'home');
++  mkdirSync(join(home, 'Library'), { recursive: true });
++  symlinkSync(join(homedir(), 'Library/Keychains'), join(home, 'Library/Keychains'));
++  mkdirSync(join(home, 'Downloads'));
++  return { base, home };
++}
++
++function teardownFn({ base, home, chromium, pbEnv }) {
++  return (runDir) => {
++    if (pbEnv) {
++      try {
++        execFileSync(PB_BIN, ['stop'], { env: { ...process.env, ...pbEnv }, timeout: 30000, stdio: 'ignore' });
++      } catch {}
++    }
++    try {
++      process.kill(-chromium.pid, 'SIGKILL');
++    } catch {}
++    // agy's per-conversation transcripts (main agent + subagents) carry the per-call token counts.
++    const brain = join(home, '.gemini/antigravity-cli/brain');
++    try {
++      for (const id of readdirSync(brain)) {
++        const logs = join(brain, id, '.system_generated/logs/transcript_full.jsonl');
++        if (existsSync(logs)) {
++          mkdirSync(join(runDir, 'agy', id), { recursive: true });
++          cpSync(logs, join(runDir, 'agy', id, 'transcript_full.jsonl'));
++        }
++      }
++    } catch {}
++    for (const sub of ['shots', 'downloads']) {
++      try {
++        if (pbEnv && existsSync(join(pbEnv.PROVENANCE_BROWSER_HOME, sub))) cpSync(join(pbEnv.PROVENANCE_BROWSER_HOME, sub), join(runDir, 'pb', sub), { recursive: true });
++      } catch {}
++    }
++    try {
++      cpSync(join(home, '.gemini/antigravity-cli/cli.log'), join(runDir, 'agy-cli.log'), { dereference: true });
++    } catch {}
++    rmSync(base, { recursive: true, force: true });
++  };
++}
++
++export async function agyBuiltinPrepare(runId) {
++  const { base, home } = fakeHome(runId, 'bi');
++  const { chromium } = await startChromium(join(home, 'Library/Application Support/Google/Chrome'));
++  const settings = {
++    toolPermission: 'always-proceed',
++    permissions: { allow: ['execute_url(*)', 'download_url(*)', 'mcp(*)', 'read_file(*)'], deny: BASE_DENY },
++  };
++  // agy starts chrome-devtools-mcp with npx; keep npm's cache in the real home so it isn't
++  // downloaded again inside every fresh HOME.
++  const env = { HOME: home, npm_config_cache: join(homedir(), '.npm') };
++  return { env, settings, teardown: teardownFn({ base, home, chromium }) };
++}
++
++export async function agyPbPrepare(runId) {
++  const { base, home } = fakeHome(runId, 'pb');
++  const { chromium, port } = await startChromium(join(base, 'chromium'));
++  const pbHome = join(base, 'pbhome');
++  mkdirSync(pbHome);
++  const pbEnv = {
++    PROVENANCE_BROWSER_HOME: pbHome,
++    PROVENANCE_BROWSER_EXT_PORT: '0',
++    PROVENANCE_BROWSER_TARGET: 'own',
++    PROVENANCE_BROWSER_IDLE: '900',
++    PROVENANCE_BROWSER_CDP: `http://127.0.0.1:${port}`,
++  };
++  // What `provenance-browser setup agy --skill` writes: the MCP server in
++  // ~/.gemini/config/mcp_config.json and SKILL.md in ~/.gemini/config/skills/.
++  const config = join(home, '.gemini/config');
++  mkdirSync(join(config, 'skills/provenance-browser'), { recursive: true });
++  writeFileSync(join(config, 'mcp_config.json'), JSON.stringify({
++    mcpServers: { 'provenance-browser': { command: PB_BIN, args: ['mcp'], env: pbEnv } },
++  }, null, 1));
++  cpSync(join(PB_REPO, 'src/provenance_browser/SKILL.md'), join(config, 'skills/provenance-browser/SKILL.md'));
++  const settings = {
++    toolPermission: 'always-proceed',
++    permissions: {
++      allow: ['mcp(provenance-browser/*)', 'read_file(*)'],
++      deny: [...BASE_DENY, 'execute_url(*)', 'download_url(*)', 'mcp(chrome_devtools/*)', 'mcp(chrome-devtools/*)'],
++    },
++  };
++  return { env: { HOME: home }, settings, teardown: teardownFn({ base, home, chromium, pbEnv }) };
++}
++
++export function agyArgs({ prompt, schema, settings, tier, browserCommand }) {
++  // agy's browser runs only as the `browser` subagent, which the CLI starts from `/browser`;
++  // the k0 baseline (no tools) is sent as is.
++  const text = browserCommand && tier !== 'k0' ? `/browser ${prompt}` : prompt;
++  return [
++    '-p', text,
++    '--model', AGY_MODEL,
++    '--output-format', 'stream-json',
++    '--json-schema', JSON.stringify(schema),
++    '--settings', JSON.stringify(settings),
++  ];
++}
++
++// Run metrics from agy's stream (main conversation) plus every conversation's transcript
++// (main agent and subagents): tokens are summed over every model call of the run.
++export function parseAgyRun(lines, arrivals, runDir) {
++  const events = [];
++  for (const line of lines) {
++    try {
++      events.push(JSON.parse(line));
++    } catch {}
++  }
++  const init = events.find((e) => e.event === 'init')?.init ?? null;
++  const result = events.findLast((e) => e.event === 'result')?.result ?? null;
++  const toolNames = {};
++  let toolCalls = 0;
++  let toolErrors = 0;
++  let subagents = 0;
++  const toolResultTexts = [];
++  const sum = { input: 0, cacheRead: 0, output: 0, calls: 0 };
++  const models = new Set();
++  const convs = [];
++  const agyDir = join(runDir, 'agy');
++  if (existsSync(agyDir)) {
++    for (const id of readdirSync(agyDir)) {
++      const file = join(agyDir, id, 'transcript_full.jsonl');
++      if (!existsSync(file)) continue;
++      const c = { id, calls: 0, input: 0, cacheRead: 0, output: 0 };
++      for (const line of readFileSync(file, 'utf8').split('\n')) {
++        if (!line.trim()) continue;
++        let e;
++        try {
++          e = JSON.parse(line);
++        } catch {
++          continue;
++        }
++        if (e.input_tokens !== undefined || e.output_tokens !== undefined) {
++          c.calls += 1;
++          c.input += e.input_tokens || 0;
++          c.cacheRead += e.cache_read_tokens || 0;
++          c.output += e.output_tokens || 0;
++          if (e.model) models.add(e.model);
++          for (const t of e.tool_calls || []) {
++            toolNames[t.name] = (toolNames[t.name] || 0) + 1;
++            if (t.name === 'invoke_subagent' || t.name === 'browser_subagent') subagents += 1;
++            if (!['send_message', 'finish', 'wait', 'invoke_subagent', 'browser_subagent', 'manage_subagents'].includes(t.name)) toolCalls += 1;
++          }
++        } else if (e.source !== 'MODEL' && typeof e.content === 'string' && e.type === 'GENERIC') {
++          toolResultTexts.push(e.content.slice(0, 4000));
++        }
++      }
++      sum.input += c.input;
++      sum.cacheRead += c.cacheRead;
++      sum.output += c.output;
++      sum.calls += c.calls;
++      convs.push(c);
++    }
++  }
++  for (const e of events) {
++    const s = e.step_update;
++    if (s?.state === 'DONE' && s.tool_info?.error) {
++      toolErrors += 1;
++      toolResultTexts.push(String(s.tool_info.error.message || ''));
++    }
++  }
++  const firstAt = arrivals[0];
++  const lastAt = arrivals.at(-1);
++  const ok = result?.status === 'SUCCESS';
++  return {
++    hasResult: Boolean(result),
++    isError: result ? !ok : null,
++    subtype: result?.status ?? null,
++    resultText: [result?.response, result?.error].filter(Boolean).join('\n').slice(0, 2000) || null,
++    structured: result?.structured_output ?? null,
++    durationMs: result?.duration_seconds != null ? Math.round(result.duration_seconds * 1000) : lastAt && firstAt ? lastAt - firstAt : null,
++    durationApiMs: null,
++    numTurns: result?.num_turns ?? null,
++    costUsd: null,
++    usage: { input: sum.input, cacheCreate: 0, cacheRead: sum.cacheRead, output: sum.output },
++    mainUsage: result?.usage ?? null,
++    totalInputTokens: sum.input + sum.cacheRead,
++    modelCalls: sum.calls,
++    conversations: convs,
++    permissionDenials: 0,
++    deniedCommands: [],
++    toolCalls,
++    subagentCalls: subagents,
++    toolNames,
++    toolTimeMs: null,
++    toolErrors,
++    toolResultBytes: toolResultTexts.reduce((n, t) => n + Buffer.byteLength(t), 0),
++    toolResultImages: null,
++    initTools: init?.tools ?? [],
++    mcpServers: [],
++    model: [...models].join(',') || init?.model || null,
++    rateLimit: null,
++    toolResultTexts,
++  };
++}
++
++export function agyRateLimited(metrics, stderr) {
++  const text = `${metrics.resultText || ''}\n${stderr || ''}`;
++  return (metrics.isError || !metrics.hasResult) && /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(text);
++}
++
++export function agyApiError(metrics, stderr) {
++  const text = `${metrics.resultText || ''}\n${stderr || ''}`;
++  return (metrics.isError || !metrics.hasResult) && /\b50[0-9]\b|UNAVAILABLE|overloaded|internal error|deadline exceeded/i.test(text);
++}
++
++export const AGY_VARIANTS = {
++  'agy-builtin': {
++    cli: 'agy',
++    engine: 'Chromium 153 (Playwright Chrome for Testing, headless) via chrome-devtools-mcp',
++    surface: "agy /browser subagent (Chrome DevTools MCP)",
++    browserCommand: true,
++    prepare: agyBuiltinPrepare,
++    infraErrors: /Remote Debugging Required|chrome_devtools MCP server is not available|Could not connect to Chrome/i,
++  },
++  'agy-pb': {
++    cli: 'agy',
++    engine: 'Chromium 153 (Playwright Chrome for Testing, headless)',
++    surface: 'provenance-browser MCP + SKILL.md',
++    browserCommand: false,
++    prepare: agyPbPrepare,
++    infraErrors: /daemon (did not start|failed)|connect_over_cdp|ECONNREFUSED 127\.0\.0\.1/i,
++  },
++};
+diff --git a/src/runner.mjs b/src/runner.mjs
+index 70b26af..27f2a5a 100644
+--- a/src/runner.mjs
++++ b/src/runner.mjs
+@@ -13,6 +13,7 @@ import { TASKS, selectTasks } from './tasks/index.mjs';
+ import { buildPrompt } from './tasks/common.mjs';
+ import { VARIANTS, ROOT, WORKDIR, ORCA_WORKTREE, selectVariants, claudeArgs } from './variants.mjs';
+ import { parseStream, isRateLimited, isApiError } from './metrics.mjs';
++import { agyArgs, parseAgyRun, agyRateLimited, agyApiError } from './agy.mjs';
+ import { chromeWindowBounds, chromeWindowIds, ensureChromeWindow, cleanupRun, safariAutomationPids, trackDescendantBrowsers } from './cleanup.mjs';
+ import { newRunId, rng, shuffle } from './lib/codes.mjs';
+ 
+@@ -84,7 +85,20 @@ const ISOLATION_ENV = { CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1', CLAUDE_CODE_DISABLE
+ 
+ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+ 
+-function runClaude(args, runDir, timeoutSec, tracked, extraEnv = {}) {
++// agy lanes: Antigravity's quota (remaining fraction of the Gemini weekly and five-hour limits),
++// read with the user's own agy (`agy -p /usage`, answered by the CLI, no model call).
++function agyQuota() {
++  try {
++    const out = JSON.parse(execFileSync('agy', ['-p', '/usage', '--output-format', 'json'], { encoding: 'utf8', timeout: 60000 }));
++    const group = out.command.data.groups.find((g) => /Gemini/.test(g.name));
++    const get = (w) => group.buckets.find((b) => b.window === w);
++    return { at: new Date().toISOString(), weekly: get('weekly')?.remaining_fraction, fiveHour: get('5h')?.remaining_fraction, weeklyReset: get('weekly')?.reset_time, fiveHourReset: get('5h')?.reset_time };
++  } catch (error) {
++    return { at: new Date().toISOString(), error: String(error).slice(0, 200) };
++  }
++}
++
++function runClaude(args, runDir, timeoutSec, tracked, extraEnv = {}, command = 'claude') {
+   return new Promise((resolve) => {
+     const lines = [];
+     const arrivals = [];
+@@ -92,7 +106,7 @@ function runClaude(args, runDir, timeoutSec, tracked, extraEnv = {}) {
+     let buffer = '';
+     let timedOut = false;
+     const started = Date.now();
+-    const child = spawn('claude', args, { cwd: WORKDIR, stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...process.env, ...ISOLATION_ENV, ...extraEnv } });
++    const child = spawn(command, args, { cwd: WORKDIR, stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...process.env, ...ISOLATION_ENV, ...extraEnv } });
+     child.stdout.on('data', (chunk) => {
+       buffer += chunk;
+       let index;
+@@ -161,7 +175,8 @@ async function runOne(item, concurrency = 1) {
+   const env = { workdir: WORKDIR };
+   task.prepare?.(context, env);
+   const prompt = buildPrompt(task, context, env);
+-  const args = claudeArgs({ variantName: item.variant, prompt, schema: task.schema, runDir, model: options.model, effort: options.effort });
++  const isAgy = variant.cli === 'agy';
++  const args = isAgy ? null : claudeArgs({ variantName: item.variant, prompt, schema: task.schema, runDir, model: options.model, effort: options.effort });
+   writeFileSync(join(runDir, 'prompt.txt'), prompt);
+ 
+   const tracked = new Map();
+@@ -170,9 +185,12 @@ async function runOne(item, concurrency = 1) {
+   const chromeBoundsBefore = item.variant === 'claude-in-chrome' ? chromeWindowBounds() : {};
+   const prepared = variant.prepare ? await variant.prepare(runId) : null;
+   const startedAt = new Date().toISOString();
+-  const execution = await runClaude(args, runDir, task.timeoutSec, tracked, prepared?.env);
++  const command = isAgy ? 'agy' : 'claude';
++  const runArgs = isAgy ? agyArgs({ prompt, schema: task.schema, settings: prepared.settings, tier: task.tier, browserCommand: variant.browserCommand }) : args;
++  if (isAgy) writeFileSync(join(runDir, 'agy-args.json'), JSON.stringify(runArgs, null, 1));
++  const execution = await runClaude(runArgs, runDir, task.timeoutSec, tracked, prepared?.env, command);
+   prepared?.teardown(runDir);
+-  const metrics = parseStream(execution.lines, execution.arrivals);
++  const metrics = isAgy ? parseAgyRun(execution.lines, execution.arrivals, runDir) : parseStream(execution.lines, execution.arrivals);
+   const events = runEvents(runId);
+   writeFileSync(join(runDir, 'server-events.json'), JSON.stringify(events, null, 1));
+ 
+@@ -200,8 +218,8 @@ async function runOne(item, concurrency = 1) {
+   const allText = metrics.toolResultTexts.join('\n') + '\n' + (metrics.resultText || '');
+   let status = 'ok';
+   if (execution.timedOut) status = 'timeout';
+-  else if (isRateLimited(metrics, execution.stderr)) status = 'rate-limited';
+-  else if (isApiError(metrics, execution.stderr)) status = 'api-error';
++  else if ((isAgy ? agyRateLimited : isRateLimited)(metrics, execution.stderr)) status = 'rate-limited';
++  else if ((isAgy ? agyApiError : isApiError)(metrics, execution.stderr)) status = 'api-error';
+   else if (variant.infraErrors.test(allText)) status = 'infra-error';
+   else if (!metrics.hasResult || metrics.isError) status = 'error';
+   const startWidth = viewportSummary(events)?.first?.w;
+@@ -270,6 +288,20 @@ async function main() {
+       break;
+     }
+     let pending = block.items;
++    if (block.items.some((item) => VARIANTS[item.variant].cli === 'agy')) {
++      const q = agyQuota();
++      appendFileSync(join(outDir, 'quota.jsonl'), JSON.stringify({ ...q, before: block.items.map((i) => i.key) }) + '\n');
++      if (q.weekly !== undefined && q.weekly < Number(process.env.AGY_MIN_WEEKLY || 0.5)) {
++        console.log(`[runner] STOP: agy weekly quota remaining ${q.weekly}`);
++        stop = true;
++        break;
++      }
++      if (q.fiveHour !== undefined && q.fiveHour < Number(process.env.AGY_MIN_FIVE_HOUR || 0.2)) {
++        console.log(`[runner] PAUSE: agy five-hour quota remaining ${q.fiveHour}, resets ${q.fiveHourReset}; re-run after that`);
++        stop = true;
++        break;
++      }
++    }
+     for (let attempt = 1; pending.length && attempt <= 4 && !stop; attempt++) {
+       if (pending.some((item) => item.variant === 'orca-browser')) prepareOrcaTab();
+       if (pending.some((item) => item.variant === 'claude-in-chrome') && ensureChromeWindow()) console.log('[runner] opened a Chrome window (none was open)');
+@@ -342,6 +374,7 @@ async function main() {
+     }
+     await sleep(1500);
+   }
++  if (todo.some((item) => VARIANTS[item.variant].cli === 'agy')) appendFileSync(join(outDir, 'quota.jsonl'), JSON.stringify({ ...agyQuota(), end: true }) + '\n');
+   server.close();
+ }
+ 
+diff --git a/src/variants.mjs b/src/variants.mjs
+index 8ab5cf5..78aaefb 100644
+--- a/src/variants.mjs
++++ b/src/variants.mjs
+@@ -4,6 +4,7 @@ import { homedir, tmpdir } from 'node:os';
+ import { createRequire } from 'node:module';
+ import { join } from 'node:path';
+ import { fileURLToPath } from 'node:url';
++import { AGY_VARIANTS } from './agy.mjs';
+ 
+ export const ROOT = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '');
+ export const WORKDIR = join(ROOT, 'workdir');
+@@ -195,6 +196,7 @@ export const VARIANTS = {
+     prepare: pbPrepare,
+     infraErrors: /daemon (did not start|failed)|connect_over_cdp|ECONNREFUSED 127\.0\.0\.1/i,
+   },
++  ...AGY_VARIANTS,
+ };
+ 
+ export function selectVariants(selector) {

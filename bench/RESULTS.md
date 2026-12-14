@@ -451,6 +451,66 @@ thrown out: the runner machine's CLAUDE.md sent logins to the user's Chrome). Ve
 MCP · Chrome lane rerun on the baseline (3 runs) and six probes with 2.1.337 gave fixed context 10.55k vs their 10.62k
 and a −0.8% median token change; runs in [results/abb_drift_runs.jsonl](results/abb_drift_runs.jsonl).
 
+### On Antigravity's agent (agy)
+
+The same 35 tasks, run counts and exclusions on a different agent: Antigravity CLI `agy` 1.5.14 with Gemini 4
+Hydrogen (Medium) (`gemini-4-hydrogen-medium`) on every model call, macOS, December 2026. Only the browser differs:
+agy's own browser, or Provenance Browser 0.3.3. 128 runs per lane (125 scored + 3 baseline), 2 at a time.
+
+| Variant | Probes solid | Passed | Median time | Median input tokens | Median output tokens | Fixed context | Input tokens, all runs | Weekly Gemini quota used |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| agy + Antigravity browser | 20/20 | 123/125 | 26 s | 134k | 2.1k | 19.7k | 19.52M | 0.68% |
+| agy + Provenance Browser | 19/20 | 122/125 | 20 s | 78k | 1.3k | 20.7k | 11.87M | 0.40% |
+
+**Quota.** Antigravity's own meter: the remaining fraction of the Gemini weekly limit from
+`agy -p /usage --output-format json`, read before every pair of runs. The lanes ran one after the other
+(Antigravity browser 06:00–06:47 UTC, Provenance Browser 06:47–07:27 UTC), so each number is the drop over that
+lane's suite. Antigravity says quota is consumed in proportion to token cost. Provenance Browser used 41% less, so
+the same weekly limit covers about 1.7× as many of these tasks. The machine's own interactive agy session stayed
+open during the run, and anything it used would count too.
+
+**Tokens.** These are summed over every model call in a run: the main agent plus any subagent, read from each
+conversation's `transcript_full.jsonl`. agy's `stream-json` `result.usage` counts only the main conversation, which
+in the Antigravity-browser lane leaves out the subagent that does the browsing. Input means uncached plus cached.
+Uncached input over all runs: 8.47M (Antigravity browser) vs 3.28M (Provenance Browser). Median model calls per run:
+10 vs 6. Every Antigravity-browser task run is a main agent handing the task to a `browser` subagent and relaying
+its answer.
+
+**Failed runs.** Antigravity browser:
+- `k1-cookie` #2: the subagent read the HttpOnly cookie from the `Set-Cookie` header, then Gemini's content-safety
+  filter blocked the main agent's reply four times. agy printed an `ERROR` result and hung until the 240 s timeout.
+- `k3-console` #1: it attributed the errors to the wrong sections (3 of 8 exact).
+
+Provenance Browser:
+- `k1-dialogs` ×3: 0.3.3 dismisses native `confirm()`/`prompt()` and has no dialog command, and Gemini reported
+  itself blocked. In the Claude Code row Opus got through by overriding `window.confirm`/`window.prompt` with
+  `eval`; Gemini never tried that.
+
+**Setup.** Harness change: [abb-agy.patch](abb-agy.patch), applied on top of
+[abb-variant.patch](abb-variant.patch) at `72e9a71`; `BENCH_PORT=8840`, `--concurrency 2`, one lane per invocation.
+- **Both lanes.** Every run gets a fresh `HOME` with only `~/Library/Keychains` linked in (for agy's sign-in), so no
+  GEMINI.md, user MCP servers, skills, plugins or settings load. Settings come through `--settings`:
+  `toolPermission: always-proceed`, with `command(*)` and `read_url(*)` denied so pages can only be reached through
+  the browser, and `read_file` allowed for screenshots and downloads. Every run gets its own private headless Chrome
+  for Testing 153 at 1728×890. Neither lane ever touches the user's Chrome. Chrome saves downloads to the OS user's
+  `~/Downloads` whatever `HOME` is set to, and the harness deletes the run's file afterwards, as it does in its
+  other lanes. Home paths in the run file are shortened to `~/`.
+- **Antigravity browser.** The task prompt is prefixed with `/browser`. In the CLI, agy's browser exists only as the
+  `browser` subagent that `/browser` starts; without the prefix, the main agent replies that it has no browser
+  tools. The subagent drives Chrome through Chrome DevTools MCP (`chrome-devtools-mcp@1.12.0 --autoConnect`, started
+  by agy), so the run's headless Chrome is placed at the default Chrome profile path inside the fake `HOME`, where
+  autoConnect looks. The App's built-in side-panel browser can't be reached from the CLI. The k0 baseline is sent
+  without the prefix.
+- **Provenance Browser.** The lane uses what `provenance-browser setup agy --skill` writes: the MCP server in
+  `~/.gemini/config/mcp_config.json` and SKILL.md in `~/.gemini/config/skills/`. The server attaches to the run's
+  Chrome with `PROVENANCE_BROWSER_CDP`. agy's own browser is off: `execute_url(*)`, `download_url(*)` and the
+  `chrome_devtools` MCP are denied, and there's no Chrome at the autoConnect path. agy exposes MCP tools lazily (the
+  agent reads the tool's schema file once, then calls it through `call_mcp_tool`); that read is in the counts.
+
+Runs: [results/abb_antigravity_runs.jsonl](results/abb_antigravity_runs.jsonl); quota snapshots:
+[results/abb_antigravity_quota.jsonl](results/abb_antigravity_quota.jsonl); `python3 bench/abb_antigravity.py`
+prints the table.
+
 ## Where other browser agents do poorly (survey, December 2026)
 
 What published benchmarks say about Playwright-based agents, Claude's browser/computer use, Browser Use and similar
