@@ -435,8 +435,13 @@ lists the own browser's cookies, HttpOnly included; the probe was rerun 3 times 
 The merged file is [results/abb_runs.jsonl](results/abb_runs.jsonl) (the replaced rows carry `from`). A later full
 rerun on a build with print-media emulation, request bodies and a viewport command
 ([results/abb_runs_rerun.jsonl](results/abb_runs_rerun.jsonl)) isn't used: those features were dropped again.
-Their `k1-cookie` runs mix models (the API's cyber safeguard refused 12 of their 15 runs on Opus 5.5, which were
-re-run on `claude-opus-5`, see their README); ours are all Opus 5.5.
+`k1-dialogs` was rerun 3 times on 0.3.4, which answers native dialogs (`dialog accept [text]` / `dialog dismiss`,
+or `--dialog accept[:text]` on the action) instead of dismissing them. 3/3 on 0.3.3 too, but only by overriding
+`window.confirm`/`window.prompt` with `eval`; on 0.3.4 Opus used the dialog commands: 4 calls, 10 s and 40k input
+tokens a run (was 6-7 calls, 26 s, 54k). The replaced runs are in
+[results/abb_dialogs_0.3.3.jsonl](results/abb_dialogs_0.3.3.jsonl). Their `k1-cookie` runs mix models (the API's
+cyber safeguard refused 12 of their 15 runs on Opus 5.5, which were re-run on `claude-opus-5`, see their README);
+ours are all Opus 5.5.
 
 **Setup.** The agent used the CLI through Bash with [SKILL.md](../src/provenance_browser/SKILL.md) appended to the
 system prompt, the way their harness wires the Orca CLI (Bash limited to `provenance-browser` commands, `dontAsk`).
@@ -455,12 +460,13 @@ and a −0.8% median token change; runs in [results/abb_drift_runs.jsonl](result
 
 The same 35 tasks, run counts and exclusions on a different agent: Antigravity CLI `agy` 1.5.14 with Gemini 4
 Hydrogen (Medium) (`gemini-4-hydrogen-medium`) on every model call, macOS, December 2026. Only the browser differs:
-agy's own browser, or Provenance Browser 0.3.3. 128 runs per lane (125 scored + 3 baseline), 2 at a time.
+agy's own browser, or Provenance Browser 0.3.3 (`k1-dialogs`: 0.3.4, see below). 128 runs per lane (125 scored + 3
+baseline), 2 at a time.
 
 | Variant | Probes solid | Passed | Median time | Median input tokens | Median output tokens | Fixed context | Input tokens, all runs | Weekly Gemini quota used |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| agy + Antigravity browser | 20/20 | 123/125 | 26 s | 134k | 2.1k | 19.7k | 19.52M | 0.68% |
-| agy + Provenance Browser | 19/20 | 122/125 | 20 s | 78k | 1.3k | 20.7k | 11.87M | 0.40% |
+| agy + Antigravity browser | 20/20 | 123/125 | 25 s | 132k | 2.1k | 19.7k | 19.54M | 0.68% |
+| agy + Provenance Browser | 20/20 | 125/125 | 19 s | 77k | 1.3k | 20.7k | 11.86M | 0.40% |
 
 **Quota.** Antigravity's own meter: the remaining fraction of the Gemini weekly limit from
 `agy -p /usage --output-format json`, read before every pair of runs. The lanes ran one after the other
@@ -481,10 +487,18 @@ its answer.
   filter blocked the main agent's reply four times. agy printed an `ERROR` result and hung until the 240 s timeout.
 - `k3-console` #1: it attributed the errors to the wrong sections (3 of 8 exact).
 
-Provenance Browser:
-- `k1-dialogs` ×3: 0.3.3 dismisses native `confirm()`/`prompt()` and has no dialog command, and Gemini reported
-  itself blocked. In the Claude Code row Opus got through by overriding `window.confirm`/`window.prompt` with
-  `eval`; Gemini never tried that.
+Provenance Browser: none. On 0.3.3 `k1-dialogs` failed 3/3: it dismissed native `confirm()`/`prompt()` and had no
+dialog command, and Gemini reported itself blocked (in the Claude Code row Opus got through by overriding
+`window.confirm`/`window.prompt` with `eval`; Gemini never tried that).
+
+**`k1-dialogs` rerun (0.3.4).** 0.3.4 added native dialog handling: the click that opens the confirm prints
+`` dialog confirm: '…' -> waiting; answer with `dialog accept [text]` or `dialog dismiss` ``, and the prompt that follows
+shows its text, word included. `k1-dialogs` was rerun 3 times in both lanes (the Antigravity-browser lane unchanged,
+for the same day and conditions), same settings, and those runs replace the earlier ones in the table. Provenance
+Browser 3/3 (was 0/3): `open`, `click`, `dialog accept`, `dialog accept <word>`, 17 s and 88k input tokens a run
+(median). Antigravity browser 3/3 (was 3/3), 25 s and 134k. The third run of each lane ran alone (3 runs, 2 at a
+time), so it counts for passes but not for the medians. Quota isn't updated (the column is the full-suite drop).
+Replaced runs: [results/abb_dialogs_0.3.3.jsonl](results/abb_dialogs_0.3.3.jsonl).
 
 **Setup.** Harness change: [abb-agy.patch](abb-agy.patch), applied on top of
 [abb-variant.patch](abb-variant.patch) at `72e9a71`; `BENCH_PORT=8840`, `--concurrency 2`, one lane per invocation.
