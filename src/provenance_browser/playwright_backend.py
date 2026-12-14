@@ -20,6 +20,20 @@ DATE_PROBE_JS = r"""el => { const s = [el.type, el.name, el.id, el.placeholder, 
           texty: el.tagName === 'INPUT' && ['text', 'search', 'tel', ''].includes(el.type), value: el.value}; }"""
 
 
+# Pausing an idle tab (no command for cfg.FREEZE s): its requestAnimationFrame loops and playing media stop until the
+# next command uses the tab, which resumes them where they were. A headless page is always "visible", so Chromium
+# never throttles it by itself, and a WebGL page left open keeps the GPU busy for nobody.
+FREEZE_JS = """() => { const w = window; if (w.__pbFrozen) return 0; const q = new Map(); let id = 2e9;
+  const media = [...document.querySelectorAll('video,audio')].filter(m => !m.paused); media.forEach(m => m.pause());
+  w.__pbFrozen = {raf: w.requestAnimationFrame, caf: w.cancelAnimationFrame, q, media};
+  w.requestAnimationFrame = function (cb) { q.set(++id, cb); return id; };
+  w.cancelAnimationFrame = function (h) { if (!q.delete(h)) w.__pbFrozen.caf.call(w, h); };
+  return 1; }"""
+THAW_JS = """() => { const w = window, f = w.__pbFrozen; if (!f) return 0; delete w.__pbFrozen;
+  w.requestAnimationFrame = f.raf; w.cancelAnimationFrame = f.caf;
+  for (const cb of f.q.values()) f.raf.call(w, cb); f.media.forEach(m => m.play().catch(() => {})); return 1; }"""
+
+
 class OwnTarget(Target):
     kind = "own"
 
@@ -34,6 +48,8 @@ class OwnTarget(Target):
         self.pending_dl = []
         self.saved = []
         self.closed = False
+        self.user_browser = bool(cdp)  # --cdp drives a Chrome someone started: treat it as the user's
+        self.frozen = set()   # pids whose animation frames / media are paused (idle)
         self.sessions = {}    # pid -> CDPSession
         self.logs = {}        # pid -> {"console": deque, "network": OrderedDict}
         self.expired = {}     # pid -> lines about dialogs dismissed after DIALOG_TIMEOUT, for that tab's next command
@@ -70,6 +86,7 @@ class OwnTarget(Target):
         pid = self.next_id
         self.next_id += 1
         self.pages[pid], self.page_ids[key] = page, pid
+        self.touch(pid)
         logs = self.logs[pid] = {"console": collections.deque(maxlen=300), "network": collections.OrderedDict()}
         page.on("download", lambda d: self.pending_dl.append(d))
         page.on("dialog", lambda d: self._on_dialog(pid, d))
@@ -166,6 +183,7 @@ class OwnTarget(Target):
             self.page_ids.pop(id(page), None)
         self.sessions.pop(pid, None)
         self.logs.pop(pid, None)
+        self.frozen.discard(pid)
         self.forget(pid)
 
     def live_pids(self):
@@ -179,6 +197,7 @@ class OwnTarget(Target):
                 raise UserError(f"--tab takes a tab number from `tabs` (e.g. --tab 3), not {tab!r}")
             if pid not in self.pages:
                 raise UserError(f"no tab {tab} (see `tabs`)")
+            self.use(pid)
             return pid, self.pages[pid]
         pid = self.my_current()
         if pid is None:  # this session's first tab: an untouched blank tab nobody owns, else a new one
@@ -191,7 +210,64 @@ class OwnTarget(Target):
                     self.new_tabs.remove(pid)
             self.claim(pid)
             self.set_current(pid)
+        self.use(pid)
         return pid, self.pages[pid]
+
+    def visible(self):
+        return self.mode == "headed"
+
+    def use(self, pid):
+        """A command works in this tab: it's not idle, and a paused one runs again."""
+        self.touch(pid)
+        if pid in self.frozen:
+            self.thaw(pid)
+
+    def freeze_idle(self, now=None):
+        """Pause the tabs nobody used for cfg.FREEZE seconds (headless private browser only). Paused ones are gone
+        over again (a no-op unless the page loaded a new document meanwhile). -> pids newly paused."""
+        if not cfg.FREEZE or self.mode == "headed" or self.user_browser or self.closed:
+            return []
+        now = now or time.time()
+        done = []
+        for pid, page in list(self.pages.items()):
+            if pid in self.dialogs or now - self.seen.setdefault(pid, now) < cfg.FREEZE:
+                continue
+            try:
+                if not page.url.startswith(("http:", "https:", "file:", "data:")):
+                    continue
+                for fr in page.frames:
+                    try:
+                        fr.evaluate(FREEZE_JS)
+                    except Exception:  # noqa: BLE001 (a frame that went away)
+                        pass
+            except Exception:  # noqa: BLE001
+                continue
+            if pid not in self.frozen:
+                self.frozen.add(pid)
+                done.append(pid)
+        return done
+
+    def thaw(self, pid):
+        self.frozen.discard(pid)
+        page = self.pages.get(pid)
+        if page is None:
+            return
+        for fr in page.frames:
+            try:
+                fr.evaluate(THAW_JS)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def drop_tab(self, pid):
+        """Close a tab for the reaper (whoever owns it), keeping the browser alive with one blank tab."""
+        page = self.pages.get(pid)
+        if page is None:
+            return
+        if len(self.pages) <= 1:
+            self._register(self.ctx.new_page())
+            self.new_tabs.clear()
+        page.close()
+        self._forget(pid)
 
     def pid_for(self, opts):
         return self.page(opts.get("tab"))[0]

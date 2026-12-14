@@ -9,7 +9,7 @@ it over a local socket and share tabs, logins and element refs.
     print(b("open", "example.com"))
     print(b("click", "find=more information"))
 """
-__version__ = "0.3.4"
+__version__ = "0.3.5"
 __all__ = ["Browser", "BrowserError", "__version__"]
 
 
@@ -24,9 +24,12 @@ class Browser:
 
     def __init__(self, **defaults):
         import os
-        from .client import session_id
+        from .client import owner_pid, session_id
         # each Browser is its own agent session (own current tab) unless session= or the environment names one
-        defaults.setdefault("session", session_id(f"py:{os.getpid()}:{id(self):x}"))
+        own = f"py:{os.getpid()}:{id(self):x}"
+        defaults.setdefault("session", session_id(own))
+        if defaults["session"] == own and not owner_pid():
+            defaults["_owner"] = os.getpid()  # its tabs are orphans once this process exits
         self.defaults, self._conn = defaults, None
 
     def __call__(self, cmd, *args, timeout=None, **opts):

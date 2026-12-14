@@ -96,6 +96,7 @@ class ChromeTarget(Target):
     one lock that a command lets go of whenever it waits on Chrome (an extension round trip, a poll), and each tab
     takes one command at a time, so calls sent together (other tabs, other agents) overlap instead of queueing."""
     kind = "chrome"
+    user_browser = True  # the user's real Chrome: only tabs of ended sessions, idle a long time, are ever reaped
     dl_lines = PerCall(list)
 
     def __init__(self, bridge):
@@ -372,7 +373,16 @@ class ChromeTarget(Target):
     def pid_for(self, opts, need=True):
         pid = self._pid_for(opts, need)
         self.hold(pid)
+        self.touch(pid)
         return pid
+
+    def drop_tab(self, pid):
+        """Close a tab for the reaper (call inside turn(), after sync())."""
+        try:
+            self.ext("close", tabId=self.cid(pid))
+        except UserError:
+            pass
+        self._drop(pid)
 
     def _pid_for(self, opts, need=True):
         tab = opts.get("tab")
@@ -633,6 +643,7 @@ class ChromeTarget(Target):
         fresh = t["id"] not in self.ids
         pid = self._pid(t["id"])
         self.hold(pid)
+        self.touch(pid)
         self.urls[pid] = t["url"]
         # not just `fresh`: with commands side by side, another session's sync can list the new tab before this
         # returns, and a tab nobody claims is left behind by `close --all` (18 of the ph4 bench runs' tabs)

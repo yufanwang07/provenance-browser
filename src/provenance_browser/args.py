@@ -4,7 +4,7 @@ import re
 GLOBAL_VALUE = {"--cdp", "--tab", "--timeout", "--target", "--session"}
 GLOBAL_BOOL = {"--headed", "--headless"}
 VALUE_OPTS = {"--grep", "--max", "--px", "--file", "--ref", "--scale", "--region", "--quality", "--filter", "--margin",
-              "--until", "--vision", "--dialog"}
+              "--until", "--vision", "--dialog", "--owner", "--idle"}
 
 
 def parse(argv):

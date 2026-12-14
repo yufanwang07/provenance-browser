@@ -221,6 +221,8 @@ class Target(VisionMixin):
         self.owner = {}     # pid -> session that opened it
         self.cur = {}       # session -> its current pid
         self.dialogs = {}   # pid -> the confirm/prompt/beforeunload waiting there {"type", "message", "default", "since"}
+        self.seen = {}      # pid -> when a command last used the tab (or it appeared)
+        self.reaped = {}    # session -> why its tabs were closed by the reaper (told on its next command)
 
     # --- primitives
     def pid_for(self, opts):
@@ -284,8 +286,78 @@ class Target(VisionMixin):
         self.session = str(opts.get("_session") or "default")
         self.gone_note = ""
 
+    def touch(self, pid):
+        if pid is not None:
+            self.seen[pid] = time.time()
+
+    # --- orphaned tabs: the tabs agent sessions opened and won't come back for (see reaper.py)
+    user_browser = False  # True: the user's own browser (their Chrome): closing is rare and cautious
+
+    def visible(self):
+        """A window someone may be looking at (a headed private browser, e.g. a human signing in): idle tabs stay."""
+        return False
+
+    def orphans(self, reg, opts=None, now=None, table=None):
+        """[(pid, session, why)] of the tabs to close. Only tabs an agent session opened here are ever candidates
+        (never the user's, never tabs taken into the group by hand).
+          private browser: the owning session ended (its process exited) and the tab has been idle `grace`
+            seconds, or nobody used the tab for TAB_IDLE seconds;
+          the user's browser: the owning session ended AND nothing used the tab for USER_IDLE seconds.
+        opts: "session" / "sessions" = close every tab of those sessions instead (private browser; the user's only
+        with "chrome"); "idle" overrides TAB_IDLE; "grace" overrides the dead-session grace."""
+        from .reaper import fmt_age
+        opts = opts or {}
+        now = now or time.time()
+        out, states = [], {}
+
+        def state(s):
+            if s not in states:
+                states[s] = reg.state(s, table)
+            return states[s]
+        only = set(opts.get("sessions") or ())
+        tab_idle = float(opts["idle"]) if opts.get("idle") is not None else cfg.TAB_IDLE
+        grace = float(opts["grace"]) if opts.get("grace") is not None else cfg.DEAD_GRACE
+        busy = {p for s, p in self.cur.items() if s not in only and state(s) == "alive"}
+        for pid in sorted(self.live_pids()):
+            s = self.owner.get(pid)
+            if not s:
+                continue  # not opened by an agent here: never touched
+            self.seen.setdefault(pid, now)  # first seen by this daemon: idle from now on, not since forever
+            idle = now - max(self.seen.get(pid, 0.0), reg.seen(s))
+            if only:
+                if s in only and (not self.user_browser or opts.get("chrome")):
+                    out.append((pid, s, "its session was closed"))
+                continue
+            st = state(s)
+            if self.user_browser:
+                if st == "dead" and pid not in busy and cfg.USER_IDLE and idle >= cfg.USER_IDLE:
+                    out.append((pid, s, f"its session ended and it was idle {fmt_age(idle)}"))
+            elif st == "dead" and pid not in busy and idle >= grace:
+                out.append((pid, s, "its session ended"))
+            elif tab_idle and idle >= tab_idle and not self.visible():
+                out.append((pid, s, f"idle {fmt_age(idle)}"))
+        return out
+
+    def reap(self, found):
+        """Close the tabs orphans() found; the sessions hear why on their next command. -> pids closed."""
+        done = []
+        for pid, s, why in found:
+            if pid not in self.live_pids():
+                continue
+            self.reaped[s] = why
+            try:
+                self.drop_tab(pid)
+            except Exception:  # noqa: BLE001 (a tab that won't close is retried on the next pass)
+                continue
+            done.append(pid)
+        return done
+
+    def drop_tab(self, pid):
+        raise NotImplementedError
+
     def claim(self, pid, session=None):
         self.owner[pid] = session or self.session
+        self.touch(pid)
         self.owner_changed()
 
     def owner_changed(self):
@@ -307,14 +379,16 @@ class Target(VisionMixin):
         if p in self.live_pids():
             return p
         lost = self.gone_cur.pop(self.session, None)
+        why = self.reaped.pop(self.session, None) if lost is not None else None
+        how = f"was closed automatically ({why})" if why else "was closed outside this session"
         mine = self.own_tabs()
         if mine:
             self.cur[self.session] = mine[-1]
             if lost is not None:
-                self.gone_note = f"(your tab {lost} was closed outside this session; now on your tab {mine[-1]})"
+                self.gone_note = f"(your tab {lost} {how}; now on your tab {mine[-1]})"
             return mine[-1]
         if lost is not None:
-            self.gone_note = f"(your tab {lost} was closed outside this session)"
+            self.gone_note = f"(your tab {lost} {how})"
         return None
 
     def whose(self, pid):
@@ -362,6 +436,7 @@ class Target(VisionMixin):
         self.last_img.pop(pid, None)
         self.vis_seen.pop(pid, None)
         self.dialogs.pop(pid, None)
+        self.seen.pop(pid, None)
 
 
     # --- observation

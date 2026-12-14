@@ -62,9 +62,24 @@ def session_id(default="default"):
     return default
 
 
+def owner_pid():
+    """The process this client's session belongs to, when the environment says (an explicit OWNER_PID, or an agent
+    app that exports its own pid); else the daemon works it out from the process tree."""
+    for key in (cfg.ENV_PREFIX + "OWNER_PID", cfg.LEGACY_PREFIX + "OWNER_PID", "CLAUDE_PID"):
+        v = (os.environ.get(key) or "").strip()
+        if v.isdigit() and int(v) > 1:
+            return int(v)
+    return None
+
+
 def _req(st, cmd, args, opts):
     opts = dict(opts or {})
     opts.setdefault("_session", session_id())
+    opts.setdefault("_cpid", os.getpid())
+    if "_owner" not in opts:
+        o = owner_pid()
+        if o:
+            opts["_owner"] = o
     return json.dumps({"token": st["token"], "cmd": cmd, "args": [str(a) for a in args], "opts": opts}
                       ).encode() + b"\n"
 

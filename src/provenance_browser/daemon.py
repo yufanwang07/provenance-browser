@@ -16,8 +16,8 @@ from .chrome_bridge import ChromeTarget, ExtBridge
 from .pairing import pair_label, save_pair_window
 from .util import UserError, cap_out, clip
 
-QUIET = {"ping", "ext_status"}  # don't count as activity for the idle timer
-HUB_CMDS = {"status", "ext_reset", "pair_open", "pair_close", "own_close", "stop"}
+QUIET = {"ping", "ext_status", "reap"}  # don't count as activity for the idle timer
+HUB_CMDS = {"status", "ext_reset", "pair_open", "pair_close", "own_close", "stop", "reap"}
 
 
 class Hub:
@@ -27,6 +27,109 @@ class Hub:
         self.own_last = 0.0
         self.bridge = ExtBridge(ext_port) if ext_port else None
         self.chrome = ChromeTarget(self.bridge) if self.bridge else None
+        from .reaper import Registry
+        self.reg = Registry()
+        self.chrome_reaped = 0.0
+
+    def note(self, opts):
+        """Remember which process a command's session belongs to (for reaping its tabs once it's gone)."""
+        try:
+            owner = opts.get("_owner")
+            self.reg.note(str(opts.get("_session") or "default"), opts.get("_cpid"),
+                          int(owner) if str(owner or "").isdigit() else None)
+        except Exception:  # noqa: BLE001 (bookkeeping never fails a command)
+            traceback.print_exc()
+
+    def reap(self, opts, auto=False):
+        """Close orphaned agent tabs (see Target.orphans); `reap --dry-run` only lists them. -> report text."""
+        from .reaper import proc_table
+        ro, sessions = {}, set()
+        if opts.get("reap_session"):
+            sessions.add(str(opts["reap_session"]))
+        if opts.get("owner") not in (None, True):
+            if not str(opts["owner"]).isdigit():
+                raise UserError("--owner takes a process id")
+            sessions |= set(self.reg.sessions_of(int(opts["owner"])))
+        if opts.get("reap_session") or opts.get("owner") not in (None, True):
+            ro["sessions"] = sessions
+            if not sessions:
+                return "no agent session on record for that owner: nothing to close"
+        if opts.get("idle") not in (None, True):
+            try:
+                ro["idle"] = float(opts["idle"]) * 60
+            except ValueError:
+                raise UserError("--idle takes minutes")
+        if not auto:
+            ro["grace"] = 0.0
+        if opts.get("chrome"):
+            ro["chrome"] = True
+        dry = bool(opts.get("dry-run") or opts.get("list"))
+        table = proc_table()
+        lines, closed, n = [], 0, 0
+        for name, t in self.reap_targets(auto):
+            if t is self.chrome:
+                try:
+                    with t.turn():
+                        t.begin({"_session": "\0reaper"})
+                        t.sync()
+                        found = t.orphans(self.reg, ro, table=table)
+                        done = [] if dry else t.reap(found)
+                        heads = {p: f"tab {p} · {clip(t.urls.get(p, ''), 100)}" for p, _, _ in found}
+                except UserError as e:
+                    lines.append(f"  chrome: {e}")
+                    continue
+            else:
+                found = t.orphans(self.reg, ro, table=table)
+                heads = {}
+                for p, _, _ in found:
+                    try:
+                        heads[p] = f"tab {p} · {clip(t.pages[p].url, 100)}"
+                    except Exception:  # noqa: BLE001
+                        heads[p] = f"tab {p}"
+                done = [] if dry else t.reap(found)
+            n += len(found)
+            closed += len(done)
+            for p, sess, why in found:
+                mark = "" if dry else (" (closed)" if p in done else " (couldn't close)")
+                lines.append(f"  {name} {heads.get(p, f'tab {p}')} · session {clip(sess, 60)}: {why}{mark}")
+        if auto:
+            if closed:
+                print(f"{time.strftime('%H:%M:%S')} reaper closed {closed} tab(s):\n" + "\n".join(lines), flush=True)
+            return ""
+        if not n:
+            return "no orphaned agent tabs"
+        head = f"{n} orphaned agent tab(s)" + (" (--dry-run: nothing closed)" if dry else f", closed {closed}")
+        return "\n".join([head] + lines)
+
+    def reap_targets(self, auto):
+        out = []
+        if self.own is not None and not self.own.closed:
+            out.append(("cdp" if self.own.user_browser else "own", self.own))
+        if self.bridge and self.bridge.connected():
+            # one daemon (the one holding the extension port) does the periodic pass over the user's Chrome
+            if not auto or (self.bridge.mode == "owner" and time.time() - self.chrome_reaped >= 5 * cfg.REAP_EVERY):
+                self.chrome_reaped = time.time()
+                out.append(("chrome", self.chrome))
+        return out
+
+    def housekeeping(self):
+        """The periodic pass (main thread, between commands): close orphaned tabs, pause idle ones."""
+        try:
+            self.reap({}, auto=True)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+        if self.own is not None and not self.own.closed:
+            try:
+                self.own.freeze_idle()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+
+    def orphan_note(self, target):
+        try:
+            n = len(target.orphans(self.reg))
+        except Exception:  # noqa: BLE001
+            return ""
+        return f"({n} orphaned agent tab(s): their session ended or went idle; `reap` closes them)" if n else ""
 
     def own_target(self, opts):
         cdp = opts.get("cdp") or None
@@ -154,12 +257,18 @@ class Hub:
         if cmd == "own_close":
             self.close_own()
             return "closed"
+        if cmd == "reap":
+            return self.reap(opts)
         args = join_text_target(cmd, args)
         target = self.login_target(opts) if cmd == "login" else self.pick(opts)
         with target.turn():  # a batch keeps its tabs to itself until its last step
             if cmd == "batch":
                 return self.batch(target, args, opts)
-            return target.run(cmd, args, opts)
+            out = target.run(cmd, args, opts)
+            if cmd in ("tabs", "tab") and not args and not opts.get("json"):
+                note = self.orphan_note(target)
+                out = f"{out}\n{note}" if note else out
+            return out
 
     def batch(self, target, args, opts):
         steps = parse_steps(args, opts)
@@ -262,6 +371,8 @@ def handle(hub, token, raw, on_main=None):
     if cmd == "stop":
         return {"ok": True, "out": "stopped"}, True
     args, opts = req.get("args") or [], req.get("opts") or {}
+    if cmd not in QUIET and cmd not in HUB_CMDS and isinstance(opts, dict):
+        hub.note(opts)
     t0 = time.perf_counter()
     lane = hub.lane(cmd, opts) if on_main else "now"
     if lane == "chrome" and (opts.get("target") or "auto").lower() == "auto":
@@ -297,7 +408,7 @@ def serve(mode, cdp, idle, ext_port):
     lsock, addr = listen()
     lsock.settimeout(1.0)
     jobs = queue.Queue()  # (fn, result box, done event): work for the main thread
-    st = {"last": time.time(), "stop": False, "busy": 0}
+    st = {"last": time.time(), "stop": False, "busy": 0, "reaped": time.time()}
     st_lock = threading.Lock()
     conns = set()
     write_state({"pid": os.getpid(), **addr, "token": token, "mode": mode, "cdp": cdp, "ext_port": ext_port,
@@ -400,6 +511,10 @@ def serve(mode, cdp, idle, ext_port):
                 except BaseException:  # noqa: BLE001
                     pass
             now = time.time()
+            if cfg.REAP_EVERY and now - st["reaped"] >= cfg.REAP_EVERY and jobs.empty():
+                st["reaped"] = now
+                hub.housekeeping()
+                now = time.time()
             # only the daemon that owns the extension port stays up for it; daemons relaying through it idle out
             connected = bool(hub.bridge and hub.bridge.connected() and hub.bridge.mode == "owner")
             last = st["last"]

@@ -52,6 +52,15 @@ All environment variables are prefixed `PROVENANCE_BROWSER_`:
 | `MAX_OUT` | `12000` | output character cap |
 | `MCP_IMAGES` | `auto` | inline images over MCP (`auto`, `all`, `off`) |
 | `CDP` | | attach to a Chrome started with `--remote-debugging-port` |
+| `TAB_IDLE` | `1200` | private browser: close an agent's tab after this many seconds without a command from its session (`0` = never) |
+| `DEAD_GRACE` | `60` | private browser: close a tab this long after its agent session ended |
+| `USER_IDLE` | `3600` | your Chrome: close an agent's tab only once its session ended **and** it sat idle this long (`0` = never) |
+| `FREEZE` | `180` | private headless browser: pause animation frames and media in tabs idle this long, until the next command |
+| `OWNER_PID` | | the process whose exit ends this client's agent session (normally found automatically) |
+
+## Tab cleanup
+
+Every tab an agent opens belongs to its session, and every session to a process: the agent app (found up the process tree, or from `OWNER_PID` / variables like `CLAUDE_PID`), an MCP server, or a Python script using the API. When that process exits, the session has ended. Once a minute the daemon closes ended sessions' tabs and long-idle agent tabs in the private browser, and pauses idle private tabs (WebGL and `requestAnimationFrame` loops stop until the next command uses the tab). In your own Chrome it only closes tabs an agent opened whose session ended and that sat idle for an hour. It never closes tabs you opened or dragged into the group. `tabs` shows how many tabs are orphaned. `reap` closes them now (`--dry-run` lists them), and `reap --session S` / `reap --owner PID` closes one finished job's tabs in the private browser (add `--chrome` for your Chrome too). A job runner can set `OWNER_PID` to its own pid for each job and call `reap --owner <pid>` when the job ends.
 
 ## Development
 

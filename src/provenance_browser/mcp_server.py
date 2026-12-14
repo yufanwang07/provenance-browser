@@ -199,6 +199,8 @@ def main():
     from .client import SESSION_VARS
     if not cfg.env("SESSION") and not any(os.environ.get(k) for k in SESSION_VARS[:5]):
         os.environ["PROVENANCE_BROWSER_SESSION"] = f"mcp:{os.getpid()}"  # one agent session per MCP server process
+        # whose tabs are orphans once this server exits (its client went away)
+        os.environ.setdefault("PROVENANCE_BROWSER_OWNER_PID", str(os.getpid()))
     session = Session()
     out = sys.stdout.buffer
     wlock = threading.Lock()

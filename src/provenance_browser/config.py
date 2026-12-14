@@ -37,6 +37,15 @@ SHOTS = os.path.join(HOME, "shots")
 LOG = os.path.join(HOME, "daemon.log")
 
 IDLE = float(env("IDLE") or 30 * 60)
+# Orphaned tabs (reaper.py). Private browser: a tab whose agent session ended is closed after DEAD_GRACE seconds,
+# any agent tab after TAB_IDLE seconds without a command from its session, and a tab idle FREEZE seconds has its
+# animation frames and media paused until the next command (headless only). The user's Chrome: only tabs an agent
+# opened whose session ended AND that were idle USER_IDLE seconds. 0 turns a rule off.
+TAB_IDLE = float(env("TAB_IDLE") or 20 * 60)
+DEAD_GRACE = float(env("DEAD_GRACE") or 60)
+USER_IDLE = float(env("USER_IDLE") or 60 * 60)
+FREEZE = float(env("FREEZE") or 3 * 60)
+REAP_EVERY = float(env("REAP_EVERY") or 60)
 EXT_PORT = int(env("EXT_PORT") or 18765)
 GROUP = env("GROUP") or "Provenance"  # the Chrome tab group the agent works in (the extension learns it on connect)
 # the unpacked extension's id, fixed by the manifest "key" (so pairing survives reinstalls and folder moves)

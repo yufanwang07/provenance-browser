@@ -75,6 +75,16 @@ an account or a login goes through the user's Chrome (--target chrome), never th
                                              in System Settings
   {prog} pair [--new] | unpair           the pairing token, for pasting by hand instead
   {prog} status | stop
+  {prog} reap [--dry-run] [--session S | --owner PID] [--idle MIN] [--chrome]
+                                             close orphaned agent tabs: in the private browser, tabs whose agent
+                                             session ended (its process exited) or that went unused {tab_idle} min;
+                                             in the user's Chrome only tabs an agent opened whose session ended and
+                                             that sat idle {user_idle} min. --session/--owner: every tab of that
+                                             session / of the sessions that process owns (private browser; --chrome:
+                                             the user's Chrome too). The daemon also does this every minute, and
+                                             pauses animations in private tabs idle {freeze} min ({env}_TAB_IDLE,
+                                             _USER_IDLE, _FREEZE in seconds; 0 = off). Tabs the user opened are never
+                                             closed. `tabs` counts the orphans.
 {extra}
 Global flags: --target chrome|own (or {env}_TARGET), --headed / --headless (own browser mode), --cdp <url>
 (own target drives a Chrome started with --remote-debugging-port), --tab <id>, --timeout <seconds> (default 15),
@@ -135,7 +145,8 @@ def fill(text, script=None):
             "ext_dir": cfg.EXT_DIR, "group": cfg.GROUP, "port": str(cfg.EXT_PORT),
             "runwith": " Run with python3." if script else "",
             "tip": f'\nzsh tip: b() {{ python3 {script} "$@"; }}   then: b open <url>' if script else "",
-            "extra": "" if script else EXTRA_STANDALONE}
+            "extra": "" if script else EXTRA_STANDALONE,
+            "tab_idle": f"{cfg.TAB_IDLE / 60:g}", "user_idle": f"{cfg.USER_IDLE / 60:g}", "freeze": f"{cfg.FREEZE / 60:g}"}
     for _ in range(2):  # {extra} brings its own {prog}
         for k, v in vals.items():
             text = text.replace("{" + k + "}", v)
@@ -271,6 +282,30 @@ def main(argv=None, compat=False, script=None):
             print(f"browser not running (starts on the next command). chrome extension: {pair_label()}. "
                   f"own profile: {cfg.PROFILE}")
             return 0
+    if cmd == "reap":  # never starts a daemon (or a browser) just to find nothing to close
+        from .client import alive, call, read_state
+        st = read_state()
+        if not alive(st):
+            print("browser not running: no tabs to reap")
+            return 0
+        try:
+            new_enough = tuple(int(x) for x in str(st.get("version") or "0").split(".")[:3]) >= (0, 3, 5)
+        except ValueError:
+            new_enough = False
+        if not new_enough:  # it would take `reap` for a page command; it reaps nothing anyway
+            print(f"the running daemon (v{st.get('version', '?')}) predates reap: nothing done (it's replaced on the "
+                  "next browser command)")
+            return 0
+        ro = {k: v for k, v in opts.items() if k in ("owner", "idle", "dry-run", "list", "chrome")}
+        if g.get("session"):
+            ro["reap_session"] = g["session"]
+        try:
+            res = call(st, "reap", [], ro, timeout=120)
+        except (OSError, ValueError) as e:
+            print(f"browser daemon didn't answer ({e})", file=sys.stderr)
+            return 1
+        print(res["out"])
+        return 0 if res["ok"] else 1
     if cmd == "batch" and args == ["-"]:
         args = [sys.stdin.read()]
     opts = {**opts, **{k: g[k] for k in ("tab", "timeout", "target", "cdp", "headed", "headless") if k in g}}
