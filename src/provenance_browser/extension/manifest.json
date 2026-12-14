@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Provenance Browser Bridge",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Lets Provenance Browser, an AI agent tool on your own computer, work in its own tab group of this Chrome. Local only, token-paired.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoYJuuRW5qUepHAn/rEyAlKJYlIAjQ+KxNFY8GeQiuLm+7AbcBFGeQSMK7pa7QEm/i7zChd87D/KgSbmg8wT2897/zWHMWNLHMiBNRmwrSzMisulWV8Y/c74zpQJtVZXwF1uRcfjoXCXwmRpAdUD4c9UrysIGqg4a3D+WWsoKZWK+WqCvpLQS8tkychiNHbsHPTJzLWQ8AX8SXbchxwOuJNLhu1vl2n0JpxR0GiW7ShjgCIrrsnMji61uNGt0Hj1L3RzwjofY6V08XVz/5T7WWBd98XjHBF7KxklDZ1o2lkqL+qtPEYgutXysw01Ktjme+CE0S7qnuWW4XYjRtiSDFwIDAQAB",
   "minimum_chrome_version": "116",

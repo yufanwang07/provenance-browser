@@ -16,6 +16,7 @@ click|hover <target> | type <target> "<text>" [--submit] [--append] | select <ta
 check|uncheck <target> | drag <from> <to> | scroll [down|up|top|bottom|N%|target] [--until "text"] | wait <ms|text=...>
 screenshot [--region x0,y0,x1,y1] [--scale F] [--marks] | view shot#N | eval "<js>" | back | reload | tabs | tab <id> | close
 console [--errors] | network [--failed] | cookies [domain] | download <ref|url> | status | help
+dialog accept [text]|dismiss: answer a confirm/prompt an action reported as waiting (up front: click e3 --dialog accept[:text]).
 target: ref (e12), find=<words>, text=<str>, css, or shot#N@x,y (that image's px; @x,y: last image). Flags: --target chrome|own, --tab N, --quiet.
 A few independent calls (other tabs via --tab N, or reads) can go out together in one turn; they run side by side.
 Not for crawling a whole site: narrow with its search, filters or sort first.

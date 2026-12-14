@@ -49,6 +49,10 @@ an account or a login goes through the user's Chrome (--target chrome), never th
   {prog} console [--errors] [--clear] [--max N]           console messages + JS errors
   {prog} network [--failed] [--filter S] [--clear] [--max N]   requests: method status type url
   {prog} eval "<js>"                     run JavaScript in the page, print the JSON result
+  {prog} dialog accept [text] | dialog dismiss   answer the native confirm/prompt/beforeunload an action
+                                             reported as waiting (alerts are accepted and reported; unanswered:
+                                             dismissed after {env}_DIALOG_TIMEOUT s, default 120). Answer up front
+                                             with any action's --dialog accept[:text]|dismiss
   {prog} back | forward | reload | tabs | tab <id> | close [id] | close --all
                                              each agent session has its own tabs; close only closes this
                                              session's (--all: every tab it opened), never the user's
@@ -113,6 +117,7 @@ HELP = """{prog}: a browser for agents; tabs and refs survive between calls.{run
   check|uncheck <target>         idempotent toggle (safe to batch blind)
   hover <target>   drag <from> <to>   scroll [down|up|N%|target] [--until "text"]
   snapshot [--all]   back   wait <ms|text=...>   eval "<js>"   screenshot [--region ...]   view shot#N
+  dialog accept [text]|dismiss   answer a confirm/prompt an action reported (or up front: --dialog accept[:text])
   batch "<step>" "<step>" ...    several steps in one call; stops on error, prints final diff
 target: ref (e12), find=<words>, text=<str>, css, or shot#N@x,y (pixels of that image; @x,y: the last).
 On `vision (why): <file>.jpg shot#N` (error, no-op, canvas/unnamed icons), Read the crop; act by ref or shot#N@x,y.

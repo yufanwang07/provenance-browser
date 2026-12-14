@@ -9,7 +9,7 @@ it over a local socket and share tabs, logins and element refs.
     print(b("open", "example.com"))
     print(b("click", "find=more information"))
 """
-__version__ = "0.3.3"
+__version__ = "0.3.4"
 __all__ = ["Browser", "BrowserError", "__version__"]
 
 

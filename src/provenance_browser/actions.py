@@ -1,7 +1,7 @@
 """Command logic shared by both targets (the user's Chrome and the private Playwright browser): observation
 (snapshot/find/text), ref resolution (refs, find=, text=, css, @x,y), actions that print only what changed,
 check/uncheck, drag, scroll --until, screenshots, logs, and batch parsing. Subclasses provide the primitives."""
-import base64, collections, contextlib, json, os, re, shlex, threading, time
+import asyncio, base64, collections, contextlib, json, os, re, shlex, threading, time
 
 from . import config as cfg
 from .args import parse
@@ -68,6 +68,53 @@ def key_events(chord, mac=False):
     if cmd and (mods & 4 or (mac and mods & 2)) and not mods & 9:
         down["commands"] = [cmd]
     return [down, {"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk, "modifiers": mods}]
+
+
+# ---------------------------------------------------------------- native dialogs (alert/confirm/prompt/beforeunload)
+
+
+class DialogOpen(BaseException):
+    """A confirm/prompt/beforeunload is waiting in the page a command was working in: nothing runs there until it's
+    answered, so the command stops and says so. A BaseException, so the `except Exception` fallbacks on the way up
+    don't swallow it (the own target gets Playwright's cancelled call, asyncio.CancelledError, for the same)."""
+
+    def __init__(self, info=None):
+        super().__init__("dialog open")
+        self.info = info or {}
+
+
+DIALOG_STOPS = (DialogOpen, asyncio.CancelledError)
+DIALOG_SAFE = {"dialog", "tabs", "tab", "status", "close", "console", "network", "downloads", "cookies", "view"}
+WAITING = "waiting; answer with `dialog accept [text]` or `dialog dismiss`"
+
+
+def dialog_line(d, how):
+    if d.get("type") == "beforeunload":  # its text is the browser's own; accept = leave the page
+        s = "dialog beforeunload: leave this page?"
+        if d.get("message"):
+            s += f" ({clip(d['message'], 100)!r})"
+    else:
+        s = f"dialog {d.get('type') or '?'}: {clip(d.get('message') or '', 300)!r}"
+    if d.get("type") == "prompt" and d.get("default"):
+        s += f" (default {clip(d['default'], 80)!r})"
+    return f"{s} -> {how}"
+
+
+def answered(d, accept, text):
+    if not accept:
+        return "dismissed"
+    return f"accepted with {clip(text or '', 80)!r}" if d.get("type") == "prompt" else "accepted"
+
+
+def dialog_plan(v):
+    """`--dialog accept|accept:<text>|dismiss` -> {"accept", "text"}: how to answer dialogs during that command."""
+    if v in (None, False, ""):
+        return None
+    how, sep, text = str(v).partition(":")
+    how = how.strip().lower()
+    if how not in ("accept", "dismiss"):
+        raise UserError("--dialog takes accept, accept:<prompt text> or dismiss")
+    return {"accept": how == "accept", "text": text if sep else None}
 
 
 # ---------------------------------------------------------------- shared target logic
@@ -145,6 +192,9 @@ class Target(VisionMixin):
     last_at = PerCall(None)  # what the last @x,y landed on
     unchanged = PerCall(False)
     closing = PerCall(False)  # set while this session's own `close` runs
+    dialog_notes = PerCall(list)  # dialog lines for this command's output
+    did = PerCall("")             # what the command did before a dialog cut it short
+    plan = PerCall(None)          # --dialog: how to answer dialogs that open during this command
 
     def turn(self):
         """Hold the target for one command (the Chrome target lets commands on other tabs run meanwhile)."""
@@ -170,6 +220,7 @@ class Target(VisionMixin):
         self.gone_cur = {}  # session -> its current tab that went away without it closing it
         self.owner = {}     # pid -> session that opened it
         self.cur = {}       # session -> its current pid
+        self.dialogs = {}   # pid -> the confirm/prompt/beforeunload waiting there {"type", "message", "default", "since"}
 
     # --- primitives
     def pid_for(self, opts):
@@ -310,6 +361,7 @@ class Target(VisionMixin):
         self.views.pop(pid, None)
         self.last_img.pop(pid, None)
         self.vis_seen.pop(pid, None)
+        self.dialogs.pop(pid, None)
 
 
     # --- observation
@@ -738,6 +790,82 @@ class Target(VisionMixin):
 
     def cmd_uncheck(self, args, opts):
         return self.cmd_check(args, opts, want=False)
+
+    # --- native dialogs
+    def answer_dialog(self, pid, d, accept, text):
+        raise NotImplementedError
+
+    def set_plan(self, plan):
+        pass  # the chrome target tells the extension
+
+    def dialog_gate(self, cmd, opts):
+        """Before a command: a dialog still waiting in its tab blocks the page, so the command is refused until it's
+        answered; one left unanswered for DIALOG_TIMEOUT is dismissed (and said so) instead."""
+        if cmd in DIALOG_SAFE or not self.dialogs or opts.get("new-tab"):
+            return
+        try:
+            pid = self.pid_for(opts)
+        except Exception:
+            return
+        d = self.dialogs.get(pid)
+        if not d:
+            return
+        if time.time() - d.get("since", time.time()) >= cfg.DIALOG_TIMEOUT:
+            self.dialogs.pop(pid, None)
+            try:
+                self.answer_dialog(pid, d, False, None)
+            except Exception:
+                pass
+            self.dialog_notes.append(dialog_line(d, f"dismissed (unanswered for {cfg.DIALOG_TIMEOUT:g}s)"))
+            return
+        raise UserError(dialog_line(d, "still open, so nothing else runs in this tab: answer it first with "
+                                       "`dialog accept [text]` or `dialog dismiss`"))
+
+    def run_cmd(self, cmd, fn, args, opts):
+        """guarded() plus native dialogs: a dialog that blocks the page stops the command, which then prints what it
+        did and the dialog (waiting for `dialog accept|dismiss`); alerts and --dialog answers are just reported."""
+        self.dialog_notes, self.did = [], ""
+        self.plan = dialog_plan(opts.get("dialog"))
+        if self.plan:
+            self.set_plan(self.plan)
+        try:
+            self.dialog_gate(cmd, opts)
+            out = self.guarded(cmd, fn, args, opts)
+        except DIALOG_STOPS as e:
+            if isinstance(e, asyncio.CancelledError) and not self.dialog_notes:
+                raise
+            out = self.did or " ".join([cmd, *(clip(str(a), 60) for a in args)])
+            if not self.dialog_notes:  # it was open already (the extension refused to touch the page)
+                self.dialog_notes.append(dialog_line(e.info, WAITING))
+        finally:
+            if self.plan:
+                self.plan = None
+                self.set_plan(None)
+        notes, self.dialog_notes = self.dialog_notes, []
+        if not notes:
+            return out
+        first, _, rest = (out or "").partition("\n")
+        return "\n".join(x for x in [first, *notes, rest] if x)
+
+    def cmd_dialog(self, args, opts):
+        pid = self.pid_for(opts)
+        d = self.dialogs.get(pid)
+        how = str(args[0]).lower() if args else ""
+        if how not in ("", "accept", "dismiss"):
+            raise UserError("usage: dialog accept [text] | dialog dismiss   (bare `dialog`: what's open)")
+        if not how:
+            return dialog_line(d, WAITING) if d else f"no dialog open in tab {pid}"
+        if not d:
+            raise UserError(f"no dialog open in tab {pid}, nothing to {how} (an action that opens one says so)")
+        accept = how == "accept"
+        text = " ".join(str(a) for a in args[1:]) if len(args) > 1 else None
+        if accept and text is None and d.get("type") == "prompt":
+            text = d.get("default") or ""
+        before = self.url_of(pid)
+        self.dialogs.pop(pid, None)
+        self.did = what = dialog_line(d, answered(d, accept, text))
+        self.answer_dialog(pid, d, accept, text if accept else None)
+        return self.after(pid, before, what, opts)
 
     def guarded(self, cmd, fn, args, opts):
         """Run a command; when an action fails, the error comes with a marked crop of where it happened."""

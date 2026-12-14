@@ -27,7 +27,17 @@ let pairing = null;              // {sock, code} while a pairing offer waits for
 const shownCodes = new Set();    // offers whose approval page was already opened
 const attached = new Set();
 const logs = new Map();          // tabId -> {console: [], net: Map(requestId -> entry)}
-const events = {newTabs: [], downloads: [], openers: {}};
+const events = {newTabs: [], downloads: [], openers: {}, dialogs: []};
+// native dialogs (alert/confirm/prompt/beforeunload) in agent tabs, seen through the debugger: an alert is accepted
+// and reported; a confirm/prompt/beforeunload gets the command's planned answer (--dialog), else it waits for the
+// daemon's `dialog` op (the page is frozen meanwhile, so ops in flight on that tab stop with 'dialog open') and is
+// dismissed after dialogTimeout. Every outcome goes back to the daemon as an event.
+const dialogs = new Map();       // tabId -> the dialog waiting there {type, message, default, since, timer}
+const dialogWaiters = new Map(); // tabId -> Set of reject fns of ops in flight on that tab
+let dialogPlan = null;           // {accept, text, until}
+let dialogTimeout = 120000;
+const PAGE_OPS = new Set(['frames', 'cdp', 'mouse', 'settle', 'nav']);
+const ACTING = new Set(['click', 'fill', 'select', 'dragHtml5']);  // page.js calls that may open a dialog
 const glowAt = new Map();        // tabId -> last time the glow was (re)shown
 const frameWaiters = new Map();  // tabId -> resolver for first Page.screencastFrame
 let idleTimer = null;
@@ -190,7 +200,7 @@ async function attach(tabId) {
   if (attached.has(tabId)) return;
   await chrome.debugger.attach({tabId}, '1.3');
   attached.add(tabId);
-  for (const m of ['Runtime.enable', 'Log.enable', 'Network.enable']) {
+  for (const m of ['Runtime.enable', 'Log.enable', 'Network.enable', 'Page.enable']) {
     try { await chrome.debugger.sendCommand({tabId}, m, {}); } catch (e) {}
   }
 }
@@ -200,7 +210,45 @@ function bucket(tabId) {
 }
 const argText = a => a.value !== undefined ? (typeof a.value === 'string' ? a.value : JSON.stringify(a.value))
                                             : (a.description || a.type);
+const pubDialog = d => ({type: d.type, message: d.message, default: d.default});
+function dialogNote(tabId, d, how, text) { events.dialogs.push({tabId, ...pubDialog(d), how, text: text ?? null}); }
+function answerDialog(tabId, accept, text) {
+  const p = {accept: !!accept};
+  if (accept && text != null) p.promptText = String(text);
+  return chrome.debugger.sendCommand({tabId}, 'Page.handleJavaScriptDialog', p);
+}
+function onDialog(tabId, p) {
+  const d = {type: p.type, message: String(p.message || '').slice(0, 2000), default: p.defaultPrompt || ''};
+  const plan = dialogPlan && dialogPlan.until > Date.now() ? dialogPlan : null;
+  if (d.type === 'alert' || plan) {
+    const accept = d.type === 'alert' || plan.accept;
+    const text = accept && d.type === 'prompt' ? (plan && plan.text != null ? plan.text : d.default) : null;
+    answerDialog(tabId, accept, text).catch(() => {});
+    dialogNote(tabId, d, accept ? 'accepted' : 'dismissed', text);
+    return;
+  }
+  d.since = Date.now();
+  d.timer = setTimeout(() => {
+    if (dialogs.get(tabId) !== d) return;
+    dialogs.delete(tabId);
+    answerDialog(tabId, false).catch(() => {});
+    dialogNote(tabId, d, 'timeout');
+  }, dialogTimeout);
+  dialogs.set(tabId, d);
+  dialogNote(tabId, d, 'waiting');
+  for (const rej of dialogWaiters.get(tabId) || []) rej(new Error('dialog open: ' + JSON.stringify(pubDialog(d))));
+}
+function noDialog(tabId) {
+  const d = dialogs.get(tabId);
+  if (d) throw new Error('dialog open: ' + JSON.stringify(pubDialog(d)));
+}
 chrome.debugger.onEvent.addListener((src, method, p) => {
+  if (method === 'Page.javascriptDialogOpening') { onDialog(src.tabId, p); return; }
+  if (method === 'Page.javascriptDialogClosed') {  // answered by the human (or gone with its page), not by us
+    const d = dialogs.get(src.tabId);
+    if (d) { dialogs.delete(src.tabId); clearTimeout(d.timer); dialogNote(src.tabId, d, p.result ? 'accepted' : 'dismissed', p.result && d.type === 'prompt' ? p.userInput : null); }
+    return;
+  }
   if (method === 'Page.screencastFrame') {
     chrome.debugger.sendCommand({tabId: src.tabId}, 'Page.screencastFrameAck', {sessionId: p.sessionId}).catch(() => {});
     const wake = frameWaiters.get(src.tabId);
@@ -235,6 +283,8 @@ chrome.debugger.onEvent.addListener((src, method, p) => {
 });
 chrome.debugger.onDetach.addListener(async (src, reason) => {
   attached.delete(src.tabId);
+  const d = dialogs.get(src.tabId);
+  if (d) { dialogs.delete(src.tabId); clearTimeout(d.timer); }
   frameWaiters.delete(src.tabId);
   if (reason === 'canceled_by_user') {  // the human hit "Cancel" on Chrome's debugging bar: that's a stop
     await chrome.storage.local.set({paused: true});
@@ -285,6 +335,7 @@ const OPS = {
   },
   async nav({tabId, how}) {
     await usableTab(tabId);
+    noDialog(tabId);
     if (how === 'back') await chrome.tabs.goBack(tabId);
     else if (how === 'forward') await chrome.tabs.goForward(tabId);
     else await chrome.tabs.reload(tabId);
@@ -292,9 +343,11 @@ const OPS = {
     if (t && !allowedUrl(t.url)) refuse(t.url);
     return info(t);
   },
-  async settle({tabId, ms}) { const t = await settle(tabId, ms || 8000); return t ? info(t) : null; },
+  async settle({tabId, ms}) { noDialog(tabId); const t = await settle(tabId, ms || 8000); return t ? info(t) : null; },
   async frames({tabId, fn, arg, frameIds}) {
     await usableTab(tabId);
+    noDialog(tabId);
+    if (ACTING.has(fn)) await attach(tabId).catch(() => {});  // so a dialog it opens is seen
     if (fn !== 'indicator') await glow(tabId);
     const frames = await chrome.webNavigation?.getAllFrames?.({tabId}).catch(() => null);
     const res = await call(tabId, fn, arg, frameIds);
@@ -305,6 +358,7 @@ const OPS = {
   async cdp({tabId, method, params}) {
     if (!CDP_ALLOWED.has(method)) throw new Error(`cdp method ${method} isn't allowed`);
     await usableTab(tabId);
+    noDialog(tabId);
     if (method === 'Page.captureScreenshot') {  // keep the glow out of the picture
       glowAt.delete(tabId);
       try { await call(tabId, 'indicator', {off: true}, [0]); } catch (e) {}
@@ -349,6 +403,7 @@ const OPS = {
   // and capped, since Chrome holds trusted mouse input for a hidden tab instead of answering
   async mouse({tabId, events: evs}) {
     await usableTab(tabId);
+    noDialog(tabId);
     await glow(tabId);
     await attach(tabId);
     const cap = ms => new Promise(r => setTimeout(() => r('timeout'), ms));
@@ -381,6 +436,23 @@ const OPS = {
     throw new Error('download still running after timeout');
   },
   async release() { await releaseAll(); return true; },
+  // plan: how to answer dialogs during the next command (null clears it); accept: answer the one waiting in tabId;
+  // neither: what's waiting there
+  async dialog({tabId, accept, text, plan, limit}) {
+    if (limit) dialogTimeout = limit * 1000;
+    if (plan !== undefined) {
+      dialogPlan = plan ? {accept: !!plan.accept, text: plan.text ?? null, until: Date.now() + 300000} : null;
+      if (tabId == null) return true;
+    }
+    await ourTab(tabId);
+    const d = dialogs.get(tabId);
+    if (accept === undefined) return d ? pubDialog(d) : null;
+    if (!d) return null;
+    dialogs.delete(tabId);
+    clearTimeout(d.timer);
+    await answerDialog(tabId, accept, accept && d.type === 'prompt' ? (text ?? d.default) : null);
+    return pubDialog(d);
+  },
 };
 
 async function releaseAll() {
@@ -440,12 +512,24 @@ async function onMessage(sock, token, cnonce, raw) {
     try {
       const fn = OPS[m.op];
       if (!fn) throw new Error('unknown op ' + m.op);
-      res = {type: 'res', id: m.id, ok: true, result: await fn(m.params || {})};
+      const params = m.params || {};
+      let result;
+      if (PAGE_OPS.has(m.op) && params.tabId != null) {  // a dialog that opens meanwhile freezes the page: stop
+        let rej;
+        const stop = new Promise((_, r) => { rej = r; });
+        if (!dialogWaiters.has(params.tabId)) dialogWaiters.set(params.tabId, new Set());
+        dialogWaiters.get(params.tabId).add(rej);
+        const work = fn(params);
+        work.catch(() => {});
+        try { result = await Promise.race([work, stop]); } finally { dialogWaiters.get(params.tabId)?.delete(rej); }
+      } else result = await fn(params);
+      res = {type: 'res', id: m.id, ok: true, result};
     } catch (e) {
       res = {type: 'res', id: m.id, ok: false, error: String((e && e.message) || e)};
     }
-    if (events.newTabs.length || events.downloads.length) {
-      res.events = {newTabs: events.newTabs.splice(0), downloads: events.downloads.splice(0), newTabOpeners: events.openers};
+    if (events.newTabs.length || events.downloads.length || events.dialogs.length) {
+      res.events = {newTabs: events.newTabs.splice(0), downloads: events.downloads.splice(0), newTabOpeners: events.openers,
+                    dialogs: events.dialogs.splice(0)};
       events.openers = {};
     }
     if (sock.readyState === WebSocket.OPEN) { try { sock.send(JSON.stringify(res)); } catch (e) {} }

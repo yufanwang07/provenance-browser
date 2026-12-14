@@ -86,6 +86,27 @@ class Parsing(unittest.TestCase):
         with self.assertRaises(UserError):
             actions.parse_steps(["text --grep"], {})  # a flag without its value: an error, not an exit
 
+    def test_dialog_flag_and_lines(self):
+        g, o, pos = args.parse(["click", "e3", "--dialog", "accept:Ada Lovelace"])
+        self.assertEqual(o, {"dialog": "accept:Ada Lovelace"})
+        self.assertEqual(actions.dialog_plan(o["dialog"]), {"accept": True, "text": "Ada Lovelace"})
+        self.assertEqual(actions.dialog_plan("accept"), {"accept": True, "text": None})
+        self.assertEqual(actions.dialog_plan("accept:"), {"accept": True, "text": ""})
+        self.assertEqual(actions.dialog_plan("Dismiss"), {"accept": False, "text": None})
+        self.assertIsNone(actions.dialog_plan(None))
+        with self.assertRaises(UserError):
+            actions.dialog_plan("yes")
+        self.assertEqual(actions.dialog_line({"type": "confirm", "message": "Delete all demo data?"}, actions.WAITING),
+                         "dialog confirm: 'Delete all demo data?' -> waiting; answer with `dialog accept [text]` "
+                         "or `dialog dismiss`")
+        d = {"type": "prompt", "message": "Name?", "default": "anon"}
+        self.assertEqual(actions.dialog_line(d, actions.answered(d, True, "Bo")),
+                         "dialog prompt: 'Name?' (default 'anon') -> accepted with 'Bo'")
+        self.assertEqual(actions.dialog_line({"type": "beforeunload", "message": ""}, "dismissed"),
+                         "dialog beforeunload: leave this page? -> dismissed")
+        steps = actions.parse_steps(["click e3 --dialog dismiss", "dialog accept 'two words'"], {})
+        self.assertEqual(steps, [("click", ["e3"], {"dialog": "dismiss"}), ("dialog", ["accept", "two words"], {})])
+
     def test_key_events(self):
         down, up = actions.key_events("Control+a", mac=True)
         self.assertEqual(down["commands"], ["selectAll"])

@@ -388,6 +388,28 @@ class ChromeExtension(unittest.TestCase):
             th.join()
         self.assertIn("closed 6 tab(s)", self.b("--session", "pb-opener", "close", "--all"))
 
+    def test_16_native_dialogs(self):
+        self.ctx.on("dialog", lambda d: None)  # keep this Playwright from auto-dismissing them: the extension answers
+        self.b("open", self.base + "/dialogs.html")
+        out = self.b("click", "text=Delete")
+        self.assertIn("dialog confirm: 'Delete all demo data?' -> waiting", out)
+        self.assertIn("still open", self.b("snapshot", ok=False))
+        out = self.b("dialog", "accept")
+        self.assertIn("-> accepted", out)
+        self.assertIn("deleted", self.b("text", "#out"))
+        self.assertIn("'Your name?' (default 'anon') -> waiting", self.b("click", "text=Name"))
+        self.b("dialog", "accept", "Ada")
+        self.assertIn("hi Ada", self.b("text", "#out"))
+        self.assertIn("dialog alert: 'Saved!' -> accepted", self.b("click", "text=Alert"))
+        self.assertIn("after alert", self.b("text", "#out"))
+        out = self.b("click", "text=Both", "--dialog", "accept:42")
+        self.assertIn("dialog prompt: 'Code?' -> accepted with '42'", out)
+        self.assertIn("code 42", self.b("text", "#out"))
+        out = self.b("batch", "click text=Late", "dialog dismiss", "text #out")
+        self.assertIn("'Later?' -> dismissed", out)
+        self.assertIn("later no", out)
+
+
 def ws_frame(obj):
     """A masked client->server websocket text frame."""
     data = json.dumps(obj).encode()
@@ -395,6 +417,7 @@ def ws_frame(obj):
     head = bytes([0x81]) + (bytes([0x80 | len(data)]) if len(data) < 126 else bytes([0x80 | 126]) +
                             len(data).to_bytes(2, "big"))
     return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
 
 
 class Pairing(unittest.TestCase):

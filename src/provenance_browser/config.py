@@ -56,6 +56,8 @@ CDP = env("CDP") or None
 MCP_IMAGES = (env("MCP_IMAGES") or "auto").lower()  # MCP: attach screenshots / strong vision crops as images
 
 DEFAULT_TIMEOUT = 15.0
+# a confirm/prompt/beforeunload left unanswered this long gets dismissed (so a forgotten one doesn't block the page)
+DIALOG_TIMEOUT = float(env("DIALOG_TIMEOUT") or 120)
 PROTO = 3  # daemon protocol version: a daemon speaking another one gets restarted
 
 

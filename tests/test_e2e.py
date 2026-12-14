@@ -140,6 +140,14 @@ cl.onclick = e => { const o = e.target.closest('[role=option]'); if (!o) return;
 d1.addEventListener('keyup', () => { clearTimeout(t); t = setTimeout(() => applied = d1.value, 1000); });
 d1.addEventListener('blur', () => setTimeout(() => d1.value = applied, 30));
 d2.addEventListener('blur', () => setTimeout(() => d2.value = '12/08/2026', 30));</script>""",
+    # native dialogs: confirm, prompt, alert, a confirm then a prompt, and one that opens after the click returned
+    "dialogs.html": """<!doctype html><title>Dialogs</title>
+<button onclick="out.textContent = confirm('Delete all demo data?') ? 'deleted' : 'kept'">Delete</button>
+<button onclick="const n = prompt('Your name?', 'anon'); out.textContent = n === null ? 'no name' : 'hi ' + n">Name</button>
+<button onclick="alert('Saved!'); out.textContent = 'after alert'">Alert</button>
+<button onclick="if (confirm('Sure?')) { const n = prompt('Code?'); out.textContent = 'code ' + n }">Both</button>
+<button onclick="setTimeout(() => { out.textContent = confirm('Later?') ? 'later yes' : 'later no' }, 300)">Late</button>
+<div id=out>idle</div>""",
     "overlay.html": """<!doctype html><title>Overlay</title><button onclick="out.textContent='did it'">Do it</button>
 <div id=out>idle</div><div id=ov style="position:fixed;inset:0;background:#0007;display:flex;align-items:center;
 justify-content:center"><div style="background:#fff;padding:20px"><p>Cookies?</p>
@@ -580,6 +588,57 @@ class BrowserTool(unittest.TestCase):
         self.assertIn("!! the page put back '12/08/2026'", self.b("type", "#d2", "06/30/2027"))
         self.assertEqual(json.loads(self.b("eval", "[d0.value, d1.value, d2.value]")),
                          ["05/01/2027", "05/31/2027", "12/08/2026"])
+
+    def test_28_native_dialogs(self):
+        self.b("open", self.base + "/dialogs.html")
+        out = self.b("click", "text=Delete")
+        self.assertIn("clicked text=Delete", out)
+        self.assertIn("dialog confirm: 'Delete all demo data?' -> waiting; answer with `dialog accept [text]`", out)
+        out = self.b("snapshot", ok=False)  # the page is frozen: other commands are refused, not hung
+        self.assertIn("still open", out)
+        self.assertIn("'Delete all demo data?' -> waiting", self.b("dialog"))
+        out = self.b("dialog", "accept")
+        self.assertIn("dialog confirm: 'Delete all demo data?' -> accepted", out)
+        self.assertIn("deleted", out)
+        out = self.b("click", "text=Name")
+        self.assertIn("dialog prompt: 'Your name?' (default 'anon') -> waiting", out)
+        out = self.b("dialog", "accept", "Ada Lovelace")
+        self.assertIn("-> accepted with 'Ada Lovelace'", out)
+        self.assertIn("hi Ada Lovelace", self.b("text", "#out"))
+        out = self.b("click", "text=Alert")  # alerts are just reported
+        self.assertIn("dialog alert: 'Saved!' -> accepted", out)
+        self.assertIn("after alert", self.b("text", "#out"))
+        out = self.b("click", "text=Both", "--dialog", "accept:42")  # answered up front: nothing waits
+        self.assertIn("dialog confirm: 'Sure?' -> accepted", out)
+        self.assertIn("dialog prompt: 'Code?' -> accepted with '42'", out)
+        self.assertIn("code 42", self.b("text", "#out"))
+        out = self.b("click", "text=Both")  # one answer at a time: the prompt shows up after the confirm
+        self.assertIn("'Sure?' -> waiting", out)
+        out = self.b("dialog", "accept")
+        self.assertIn("dialog prompt: 'Code?' -> waiting", out)
+        self.assertIn("code null", self.b("dialog", "dismiss"))
+        out = self.b("batch", "click text=Late", "dialog dismiss", "text #out")
+        self.assertIn("'Later?' -> waiting", out)
+        self.assertIn("'Later?' -> dismissed", out)
+        self.assertIn("later no", out)
+        self.assertIn("no dialog open", self.b("dialog", "dismiss", ok=False))
+        self.assertIn("--dialog takes", self.b("click", "text=Delete", "--dialog", "maybe", ok=False))
+
+    def test_29_forgotten_dialog_is_dismissed(self):
+        home = tempfile.mkdtemp(prefix="pb_home_")
+        env = clean_env(PROVENANCE_BROWSER_HOME=home, PROVENANCE_BROWSER_IDLE="300", PROVENANCE_BROWSER_EXT_PORT="0",
+                        PROVENANCE_BROWSER_DIALOG_TIMEOUT="2")
+        try:
+            self.b("open", self.base + "/dialogs.html", "--no-snap", env=env)
+            self.assertIn("-> waiting", self.b("click", "text=Delete", env=env))
+            time.sleep(4)  # the daemon dismisses it while idle; the tab's next command says so
+            out = self.b("text", "#out", env=env)
+            self.assertIn("'Delete all demo data?' -> dismissed (unanswered for 2s)", out)
+            self.assertIn("kept", out)
+        finally:
+            subprocess.run([sys.executable, *TOOL, "stop"], env=env, capture_output=True, timeout=60)
+            shutil.rmtree(home, ignore_errors=True)
+
 
 class IdleShutdown(unittest.TestCase):
     def test_idle_exit_and_restart(self):

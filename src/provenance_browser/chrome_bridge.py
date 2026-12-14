@@ -4,7 +4,8 @@ while `setup chrome` waits, and the ChromeTarget that runs commands only in the 
 import base64, contextlib, hashlib, json, os, re, secrets, socket, struct, threading, time, urllib.parse
 
 from . import config as cfg
-from .actions import PCT_RE, PerCall, Target, covered_msg, key_events, refuse_sensitive, scroll_arg
+from .actions import (DIALOG_STOPS, PCT_RE, WAITING, DialogOpen, PerCall, Target, answered, covered_msg, dialog_line,
+                      key_events, refuse_sensitive, scroll_arg)
 from .pairing import hm, load_pair_window, read_pair, save_pair_window, write_pair
 from .util import UserError, check_files, clip, nohash, normalize_url
 from .vision import POINT_RE
@@ -247,7 +248,17 @@ class ChromeTarget(Target):
             with self.unlocked():
                 result, events = self.bridge.call(op, params, timeout)
         except UserError as e:
+            self.take_events(getattr(e, "events", None))
             msg = str(e)
+            if msg.startswith("dialog open: "):  # a dialog froze the page (it opened during this op, or before)
+                try:
+                    info = json.loads(msg[len("dialog open: "):])
+                except ValueError:
+                    info = {}
+                pid = self.ids.get(params.get("tabId"))
+                if pid is not None and pid not in self.dialogs:
+                    self.dialogs[pid] = {**info, "since": time.time()}
+                raise DialogOpen(info)
             if re.match(r"no tab \d+|tab \d+ isn't in the", msg) and "tabId" in params:
                 pid = self.ids.get(params["tabId"])
                 if pid is not None:
@@ -257,6 +268,10 @@ class ChromeTarget(Target):
             if m and "tabId" in params:  # Chrome's words for a page an extension may not script
                 raise UserError(self.unscriptable(self.ids.get(params["tabId"]), m.group(1)))
             raise
+        self.take_events(events)
+        return result
+
+    def take_events(self, events):
         openers = (events or {}).get("newTabOpeners") or {}
         for cid in (events or {}).get("newTabs", []):
             pid = self._pid(cid)
@@ -268,7 +283,41 @@ class ChromeTarget(Target):
             self.saved.append(d["filename"])
             for sink in self.dl_sinks or [self.dl_lines]:
                 sink.append(f"downloaded: {d['filename']} ({d.get('bytes', 0)} bytes)")
-        return result
+        for d in (events or {}).get("dialogs", []):
+            pid = self.ids.get(d.get("tabId"))
+            if pid is None:
+                continue
+            how = d.get("how")
+            if how == "waiting":
+                self.dialogs[pid] = {**d, "since": time.time()}
+                line = dialog_line(d, WAITING)
+            else:
+                self.dialogs.pop(pid, None)
+                line = dialog_line(d, f"dismissed (unanswered for {cfg.DIALOG_TIMEOUT:g}s)" if how == "timeout"
+                                   else answered(d, how == "accepted", d.get("text")))
+            self.dialog_notes.append(line)
+
+    def dialog_ext(self):
+        if self.ext_version() < (0, 3, 4):
+            raise UserError(f"the Chrome extension here is {self.bridge.info.get('version') or 'old'}, which can't see or "
+                            "answer native dialogs (0.3.4+ can): ask the human to update or reload it")
+
+    def set_plan(self, plan):
+        if self.ext_version() >= (0, 3, 4):
+            try:
+                self.ext("dialog", plan=plan or False, extra={"limit": cfg.DIALOG_TIMEOUT})
+            except UserError:
+                pass
+
+    def answer_dialog(self, pid, d, accept, text):
+        self.dialog_ext()
+        if self.ext("dialog", tabId=self.cid(pid), accept=bool(accept), text=text) is None:
+            raise UserError("that dialog is gone already (answered in Chrome, or its page closed)")
+
+    def cmd_dialog(self, args, opts):
+        if args:
+            self.dialog_ext()
+        return super().cmd_dialog(args, opts)
 
     @staticmethod
     def unscriptable(pid, url):
@@ -534,7 +583,7 @@ class ChromeTarget(Target):
                 self.dl_sinks.remove(sink)
 
     def _run(self, cmd, fn, args, opts):
-        out = self.guarded(cmd, fn, args, opts)
+        out = self.run_cmd(cmd, fn, args, opts)
         if self.gone_note:  # say so when the session's current tab vanished and another of its tabs took over
             out = f"{self.gone_note}\n{out}" if out else self.gone_note
         extra = []
@@ -553,8 +602,12 @@ class ChromeTarget(Target):
         if new and cmd not in ("open", "tab", "login"):
             self.hold(new[-1])
             self.set_current(new[-1])
-            self.settle(new[-1], 5)
-            extra.append("opened new tab → " + self.head(new[-1]))
+            try:
+                self.settle(new[-1], 5)
+                extra.append("opened new tab → " + self.head(new[-1]))
+            except DIALOG_STOPS:  # its page is frozen on a dialog
+                extra += [f"opened new tab → tab {new[-1]}"] + self.dialog_notes
+                self.dialog_notes = []
         extra += self.dl_lines
         return "\n".join(x for x in [out, *extra] if x)
 
@@ -719,7 +772,7 @@ class ChromeTarget(Target):
             href = "" if opts.get("right") else self.frame_call(pid, fkey, "navHref", ref) or ""
         except Exception:
             href = ""
-        what = f"clicked {desc}"
+        self.did = what = f"clicked {desc}"
         p = self._point(pid, info, desc, opts)  # also refuses a covered target (unless --force)
         hidden = self.is_hidden(pid)
         xy = None
@@ -844,6 +897,7 @@ class ChromeTarget(Target):
             info, desc = self.target_ref(pid, args[1])
             self.frame_call(pid, info["fkey"], "focus", {"ref": info["local"], "append": True})
             what += f" on {desc}"
+        self.did = what
         self.keys(pid, args[0])
         return self.after(pid, before, what, opts)
 
@@ -1558,7 +1612,9 @@ class ExtBridge:
         if not res.get("ok"):
             if res.get("retry"):
                 raise _Resend()
-            raise UserError(res.get("error") or "extension error")
+            e = UserError(res.get("error") or "extension error")
+            e.events = res.get("events")  # (a dialog that stopped the op comes with its event)
+            raise e
         return res.get("result"), res.get("events")
 
     def close(self):

@@ -19,6 +19,7 @@ provenance-browser batch "open en.wikipedia.org" "type 'find=search box' 'Ada Lo
 
 Chain known steps with `batch` (stops on error, prints final diff). Independent calls (other pages, or tabs via `--tab N` / `open URL --new-tab`) can go out together in one turn: for a few pages, not a whole-site crawl. Run scripts in the foreground; never end your turn on a background job.
 Other commands: `find "<words>"`, `select <t> <opt>` (native/custom dropdowns and autocomplete fields: opens or types, clicks the option), `check|uncheck <t>` (idempotent), `press <key> [t]`, `hover`, `drag <from> <to>` (prints the new list order), `scroll [down|up|top|bottom|N%|t] [--until "text"]` (pages or scrollable lists), `wait <ms|text=...>`, `snapshot [--all|--diff]`, `screenshot [--region x0,y0,x1,y1] [--marks]`, `view shot#N`, `eval "<js>"`, `back`, `reload`, `tabs`, `tab <id>`, `close`, `console --errors`, `network --failed`, `cookies [domain]` (own browser; HttpOnly too), `download <ref|url>`, `status`. Full reference: `provenance-browser help all`.
+Native dialogs: alerts are accepted and reported; a confirm/prompt shows up in the output of the action that opened it (`-> waiting`): answer with `dialog accept [text]` or `dialog dismiss`, or up front with `click e3 --dialog accept[:text]|dismiss`.
 
 ## Tabs
 

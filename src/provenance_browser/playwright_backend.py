@@ -1,9 +1,10 @@
 """The private browser: a Playwright Chromium with its own persistent profile (headless by default, headed for a
 human to sign in once), or any Chrome started with --remote-debugging-port (--cdp)."""
-import collections, json, os, re, urllib.parse, urllib.request
+import asyncio, collections, json, os, re, time, urllib.parse, urllib.request
 
 from . import config as cfg
-from .actions import PCT_RE, REF_RE, Target, covered_msg, refuse_sensitive, scroll_arg
+from .actions import (DIALOG_STOPS, PCT_RE, REF_RE, WAITING, Target, answered, covered_msg, dialog_line,
+                      refuse_sensitive, scroll_arg)
 from .util import UserError, check_files, clip, normalize_url, page_js, page_js_version
 from .vision import POINT_RE
 
@@ -35,6 +36,7 @@ class OwnTarget(Target):
         self.closed = False
         self.sessions = {}    # pid -> CDPSession
         self.logs = {}        # pid -> {"console": deque, "network": OrderedDict}
+        self.expired = {}     # pid -> lines about dialogs dismissed after DIALOG_TIMEOUT, for that tab's next command
         self.call_js = ("([n, a]) => (globalThis.__bpy && globalThis.__bpy.v === %d) ? globalThis.__bpy[n](a) "
                         ": {__missing: 1}" % page_js_version())
         if cdp:
@@ -70,6 +72,7 @@ class OwnTarget(Target):
         self.pages[pid], self.page_ids[key] = page, pid
         logs = self.logs[pid] = {"console": collections.deque(maxlen=300), "network": collections.OrderedDict()}
         page.on("download", lambda d: self.pending_dl.append(d))
+        page.on("dialog", lambda d: self._on_dialog(pid, d))
         page.on("close", lambda *_: self._forget(pid))
 
         def on_console(msg):
@@ -102,6 +105,57 @@ class OwnTarget(Target):
         page.on("response", on_response)
         page.on("requestfailed", on_failed)
         return pid
+
+    def _on_dialog(self, pid, dlg):
+        """A native dialog (runs while the main code waits on a Playwright call). An alert is accepted and reported;
+        a confirm/prompt/beforeunload gets this command's --dialog answer, else it waits for `dialog accept|dismiss`:
+        the page is frozen until then, so the call in progress is cancelled and the command reports the dialog
+        (with a listener, Playwright no longer auto-dismisses; without this the call would hang)."""
+        d = {"type": dlg.type, "message": dlg.message, "default": dlg.default_value, "since": time.time()}
+        try:
+            plan = self.plan
+            if d["type"] == "alert" or plan:
+                accept = d["type"] == "alert" or plan["accept"]
+                text = (plan or {}).get("text")
+                if accept and text is None and d["type"] == "prompt":
+                    text = d["default"] or ""
+                self.dialog_notes.append(dialog_line(d, answered(d, accept, text)))
+                self.answer_dialog(pid, {"obj": dlg}, accept, text)
+                return
+        except BaseException:  # the dialog went away on its own, or the page closed
+            return
+        self.dialogs[pid] = {**d, "obj": dlg}
+        self.dialog_notes.append(dialog_line(d, WAITING))
+        for t in asyncio.all_tasks():  # the main code's Playwright calls (not another dialog handler's)
+            st = getattr(t, "__pw_stack__", None)
+            if st is not None and not t.done() and not any(f.function == "_on_dialog" for f in st):
+                t.cancel()
+
+    def answer_dialog(self, pid, d, accept, text):
+        dlg = d.get("obj")
+        try:
+            if not accept:
+                dlg.dismiss()
+            elif text is not None:
+                dlg.accept(text)
+            else:
+                dlg.accept()
+        except DIALOG_STOPS:
+            raise
+        except Exception as e:
+            raise UserError(f"couldn't answer the dialog (it may be gone already): {clip(str(e).split(chr(10))[0], 200)}")
+
+    def expire_dialogs(self):
+        """Called by the daemon when idle: dismiss dialogs nobody answered within DIALOG_TIMEOUT."""
+        for pid, d in list(self.dialogs.items()):
+            if time.time() - d.get("since", 0) >= cfg.DIALOG_TIMEOUT:
+                self.dialogs.pop(pid, None)
+                self.expired.setdefault(pid, []).append(
+                    dialog_line(d, f"dismissed (unanswered for {cfg.DIALOG_TIMEOUT:g}s)"))
+                try:
+                    self.answer_dialog(pid, d, False, None)
+                except BaseException:
+                    pass
 
     def _on_page(self, page):
         self.new_tabs.append(self._register(page))
@@ -295,7 +349,14 @@ class OwnTarget(Target):
             raise UserError(f"unknown command {cmd!r} (run {cfg.PROG} with no args for usage)")
         self.begin(opts)
         self.new_tabs.clear()
-        out = self.guarded(cmd, fn, args, opts)
+        out = self.run_cmd(cmd, fn, args, opts)
+        if self.expired:
+            try:
+                gone = self.expired.pop(self.pid_for(opts), None) if cmd != "open" or not opts.get("new-tab") else None
+            except Exception:
+                gone = None
+            if gone:
+                out = "\n".join(gone + [out])
         if self.gone_note:
             out = f"{self.gone_note}\n{out}" if out else self.gone_note
         extra = []
@@ -308,8 +369,16 @@ class OwnTarget(Target):
         new = [n for n in new if self.mine(n)]
         if new and cmd not in ("open", "tab", "login"):
             self.set_current(new[-1])
-            self.settle(new[-1], 5)
-            extra.append("opened new tab → " + self.head(new[-1]))
+            if new[-1] in self.dialogs:  # its page is frozen on a dialog (already in the output)
+                extra.append(f"opened new tab → tab {new[-1]} · {clip(self.pages[new[-1]].url, 160)}")
+            else:
+                try:
+                    self.settle(new[-1], 5)
+                    extra.append("opened new tab → " + self.head(new[-1]))
+                except DIALOG_STOPS:
+                    extra.append(f"opened new tab → tab {new[-1]}")
+                    extra += self.dialog_notes
+                    self.dialog_notes = []
         extra += self.flush_downloads()
         return "\n".join(x for x in [out, *extra] if x)
 
@@ -419,6 +488,7 @@ class OwnTarget(Target):
                 "|| a.hasAttribute('download') || /^javascript:/i.test(a.href) ? '' : a.href; }", timeout=2000)
         except Exception:
             href = ""
+        self.did = f"clicked {desc}"
         loc.click(button="right" if opts.get("right") else "left", click_count=2 if opts.get("double") else 1,
                   force=bool(opts.get("force")))
         return self.after(pid, before, f"clicked {desc}", opts, href=href)
@@ -507,11 +577,11 @@ class OwnTarget(Target):
         before = page.url
         if len(args) > 1:
             loc, desc = self.locate(pid, page, args[1])
+            self.did = what = f"pressed {args[0]} on {desc}"
             loc.press(args[0])
-            what = f"pressed {args[0]} on {desc}"
         else:
+            self.did = what = f"pressed {args[0]}"
             page.keyboard.press(args[0])
-            what = f"pressed {args[0]}"
         return self.after(pid, before, what, opts)
 
     def cmd_select(self, args, opts):

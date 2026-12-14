@@ -11,7 +11,7 @@ in turn. Exits after IDLE seconds without commands unless the extension is conne
 import json, os, queue, secrets, signal, socket, sys, threading, time, traceback
 
 from . import config as cfg
-from .actions import READS, join_text_target, parse_steps
+from .actions import DIALOG_STOPS, READS, join_text_target, parse_steps
 from .chrome_bridge import ChromeTarget, ExtBridge
 from .pairing import pair_label, save_pair_window
 from .util import UserError, cap_out, clip
@@ -192,13 +192,16 @@ class Hub:
             try:
                 target.begin(opts)
                 pid = target.pid_for({k: v for k, v in opts.items() if k == "tab"})
-                if pid in target.live_pids():
+                if pid in target.live_pids() and pid not in target.dialogs:  # (a waiting dialog freezes the page)
                     now = target.update(pid)
                     if now and now[0].startswith("→ ") and now[0] in "\n".join(out):
                         now = now[1:]
                     out += ["now:"] + now
             except UserError:
                 pass
+            except DIALOG_STOPS:
+                out += target.dialog_notes
+                target.dialog_notes = []
         return "\n".join(out)
 
 
@@ -391,6 +394,11 @@ def serve(mode, cdp, idle, ext_port):
                     box.append((f"{type(e).__name__}: {e}", False))
                 finally:
                     done.set()
+            elif hub.own is not None and hub.own.dialogs and not hub.own.closed:
+                try:  # a dialog nobody answered: dismiss it after DIALOG_TIMEOUT so the page doesn't stay frozen
+                    hub.own.expire_dialogs()
+                except BaseException:  # noqa: BLE001
+                    pass
             now = time.time()
             # only the daemon that owns the extension port stays up for it; daemons relaying through it idle out
             connected = bool(hub.bridge and hub.bridge.connected() and hub.bridge.mode == "owner")
